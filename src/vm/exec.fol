@@ -1,0 +1,2281 @@
+// Stackless Lua 5.4 VM execution loop, coroutines, pcall/xpcall, <close> unwind, hooks, and GC pacing.
+
+fun thread_should_close_on_error(vm[bor]: heap::Vm, tid: int): bol = {
+    if (vm.threads[tid].is_main) { return true; };
+    var flen: int = .len(vm.threads[tid].frames);
+    var[mut] i: int = flen - 1;
+    while (i >= 0) {
+        var fk: int = vm.threads[tid].frames[i].kind;
+        if (fk == heap::FRAME_PCALL or fk == heap::FRAME_XPCALL or fk == heap::FRAME_CLOSE_CONT) {
+            return true;
+        };
+        if (fk == heap::FRAME_META_CONT and vm.threads[tid].frames[i].cont_op == CONT_FINALIZER) {
+            return true;
+        };
+        i = i - 1;
+    };
+    var caller: int = vm.threads[tid].caller_thread;
+    if (caller >= 0 and .len(vm.threads[caller].frames) > 0) {
+        var ctop: int = .len(vm.threads[caller].frames) - 1;
+        if (vm.threads[caller].frames[ctop].kind == heap::FRAME_RESUME_CONT) {
+            if (vm.threads[caller].frames[ctop].cont_a != 0) {
+                return true;
+            };
+        };
+    };
+    return false;
+};
+
+// Advance closing TBC slots on the top FRAME_CLOSE_CONT, catching dispatch errors and continuing outer closes.
+// Returns 1 if a __close handler was pushed, 0 if all TBC slots >= min_s are drained.
+pro step_close_cont_loop(vm[mut, bor]: heap::Vm, tid: int): int = {
+    var top_i: int = .len(vm.threads[tid].frames) - 1;
+    var min_s: int = vm.threads[tid].frames[top_i].base;
+    while (true) {
+        var err_v: value::Value = vm.threads[tid].frames[top_i].cont_val;
+        var cdest: int = .len(vm.threads[tid].stack);
+        var[mut] failed: bol = false;
+        var[mut] fail_msg: str = "";
+        var stepped: int = step_close_tbc(vm, tid, min_s, err_v, cdest) || on(cmsg) {
+            failed = true;
+            fail_msg = cmsg;
+            0
+        };
+        if (failed) {
+            var csid: int = heap::intern_str(vm, fail_msg);
+            vm.threads[tid].frames[top_i].cont_val = value::Value::Str(csid);
+            vm.threads[tid].frames[top_i].cont_str = fail_msg;
+            if (vm.threads[tid].frames[top_i].cont_a == 3) {
+                vm.threads[tid].frames[top_i].cont_b = 1;
+            } else {
+                vm.threads[tid].frames[top_i].cont_a = 1;
+            };
+        } else {
+            return stepped;
+        };
+    };
+    return 0;
+};
+
+// Finish a coroutine.close(co) continuation after all TBC slots on `tid` are closed.
+pro finish_co_close_cont(vm[mut, bor]: heap::Vm, tid: int, had_err: bol, err_v: value::Value): non = {
+    var caller: int = vm.threads[tid].caller_thread;
+    vm.threads[tid].frames.clear();
+    vm.threads[tid].stack.clear();
+    vm.threads[tid].status = heap::THREAD_DEAD;
+    vm.threads[tid].caller_thread = -1;
+    vm.threads[tid].has_err = false;
+    if (caller >= 0) {
+        vm.threads[caller].status = heap::THREAD_RUNNING;
+        vm.current_thread = caller;
+        if (.len(vm.threads[caller].frames) > 0) {
+            var ctop: int = .len(vm.threads[caller].frames) - 1;
+            if (vm.threads[caller].frames[ctop].kind == heap::FRAME_RESUME_CONT) {
+                var crdest: int = vm.threads[caller].frames[ctop].return_dest;
+                var ceret: int = vm.threads[caller].frames[ctop].expected_results;
+                vm.threads[caller].frames.pop();
+                var[mut] out_vals: vec[value::Value] = {};
+                if (had_err) {
+                    out_vals.push(value::Value::Bool(false));
+                    out_vals.push(err_v);
+                } else {
+                    out_vals.push(value::Value::Bool(true));
+                };
+                deliver_results(vm, caller, [bor]out_vals, crdest, ceret);
+                if (ceret != value::VAR_MULTI) { restore_lua_frame_stack(vm, caller); };
+            };
+        };
+    };
+    return;
+};
+
+// Unwind frames on current thread until a pcall/xpcall/close/finalizer/resume boundary or root exit.
+// Returns 0 if execution should continue (boundary caught or close handler pushed), 1 if top-level error.
+pro vm_raise_error(vm[mut, bor]: heap::Vm, err_in: value::LuaErr): int / value::LuaErr = {
+    if (err_in.kind == value::ERR_FUEL or err_in.kind == value::ERR_MEMORY or err_in.kind == value::ERR_EXIT) {
+        report err_in;
+    };
+    var[mut] err: value::LuaErr = err_in;
+    var[mut] tid: int = vm.current_thread;
+
+    // If error value is Nil, synthesize a Lua string value from err.msg (with location prefix if missing).
+    if (value::is_nil([bor]err.val)) {
+        var[mut] full_msg: str = err.msg;
+        if (.len(err.chunk) > 0 and err.line > 0) {
+            full_msg = format_short_src(err.chunk) + ":" + std::fmt::int_to_str(err.line) + ": " + err.msg;
+        } else {
+            var[mut] loc_lvl: int = 1;
+            var flen0: int = .len(vm.threads[tid].frames);
+            if (flen0 > 0) {
+                var fk0: int = vm.threads[tid].frames[flen0 - 1].kind;
+                if (fk0 == heap::FRAME_NATIVE or fk0 == heap::FRAME_FORMAT_CONT or fk0 == heap::FRAME_PRINT_CONT or fk0 == heap::FRAME_REQUIRE_CONT or fk0 == heap::FRAME_GSUB_CONT or fk0 == heap::FRAME_SORT_CONT) {
+                    loc_lvl = 2;
+                };
+            };
+            var loc: str = get_error_location([bor]vm, tid, loc_lvl);
+            if (.len(loc) > 0 and not std::strn::starts_with(full_msg, loc)) {
+                full_msg = loc + full_msg;
+            };
+        };
+        var sid: int = heap::intern_str(vm, full_msg);
+        err.val = value::Value::Str(sid);
+        err.msg = full_msg;
+    };
+
+    // Uncaught error in coroutine.create (non-wrap) preserves TBC slots until coroutine.close(co).
+    if (not thread_should_close_on_error([bor]vm, tid)) {
+        var caller: int = vm.threads[tid].caller_thread;
+        vm.threads[tid].status = heap::THREAD_DEAD;
+        vm.threads[tid].caller_thread = -1;
+        vm.threads[tid].has_err = true;
+        vm.threads[tid].last_err = err;
+        vm.threads[tid].frames.clear();
+        if (caller >= 0) {
+            vm.threads[caller].status = heap::THREAD_RUNNING;
+            vm.current_thread = caller;
+            if (.len(vm.threads[caller].frames) > 0) {
+                var ctop: int = .len(vm.threads[caller].frames) - 1;
+                if (vm.threads[caller].frames[ctop].kind == heap::FRAME_RESUME_CONT) {
+                    var rdest: int = vm.threads[caller].frames[ctop].return_dest;
+                    var eret: int = vm.threads[caller].frames[ctop].expected_results;
+                    vm.threads[caller].frames.pop();
+                    var res_vals: vec[value::Value] = { value::Value::Bool(false), err.val };
+                    deliver_results(vm, caller, [bor]res_vals, rdest, eret);
+                    if (eret != value::VAR_MULTI) { restore_lua_frame_stack(vm, caller); };
+                    return 0;
+                };
+            };
+        };
+        report err;
+    };
+
+    while (true) {
+        var flen: int = .len(vm.threads[tid].frames);
+        if (flen == 0) {
+            // Unhandled error on current thread.
+            if (not vm.threads[tid].is_main and vm.threads[tid].caller_thread >= 0) {
+                var caller: int = vm.threads[tid].caller_thread;
+                vm.threads[tid].status = heap::THREAD_DEAD;
+                vm.threads[tid].caller_thread = -1;
+                vm.threads[tid].has_err = true;
+                vm.threads[tid].last_err = err;
+                vm.threads[caller].status = heap::THREAD_RUNNING;
+                vm.current_thread = caller;
+                // Deliver (false, err.val) to caller's FRAME_RESUME_CONT.
+                if (.len(vm.threads[caller].frames) > 0) {
+                    var ctop: int = .len(vm.threads[caller].frames) - 1;
+                    if (vm.threads[caller].frames[ctop].kind == heap::FRAME_RESUME_CONT) {
+                        var is_wrap: bol = vm.threads[caller].frames[ctop].cont_a != 0;
+                        var rdest: int = vm.threads[caller].frames[ctop].return_dest;
+                        var eret: int = vm.threads[caller].frames[ctop].expected_results;
+                        var _pop: opt[heap::CallFrame] = vm.threads[caller].frames.pop();
+                        if (not is_wrap) {
+                            var res_vals: vec[value::Value] = { value::Value::Bool(false), err.val };
+                            deliver_results(vm, caller, [bor]res_vals, rdest, eret);
+                            if (eret != value::VAR_MULTI) { restore_lua_frame_stack(vm, caller); };
+                            return 0;
+                        };
+                        tid = caller;
+                    } else {
+                        report err;
+                    };
+                } else {
+                    report err;
+                };
+            } else {
+                vm.threads[tid].has_err = true;
+                vm.threads[tid].last_err = err;
+                report err;
+            };
+        } else {
+            var top_i: int = flen - 1;
+            var fk: int = vm.threads[tid].frames[top_i].kind;
+            var fbase: int = vm.threads[tid].frames[top_i].base;
+            var fva: int = vm.threads[tid].frames[top_i].vararg_base;
+
+            // Clear hook suppression if unwinding past hook depth.
+            if (vm.hook_suppress_depth >= 0 and top_i <= vm.hook_suppress_depth) {
+                vm.hook_suppress_depth = -1;
+            };
+
+            if (fk == heap::FRAME_PCALL) {
+                var rdest: int = vm.threads[tid].frames[top_i].return_dest;
+                var eret: int = vm.threads[tid].frames[top_i].expected_results;
+                var close_from: int = vm.threads[tid].frames[top_i].base;
+                heap::close_upvalues_from(vm, tid, close_from);
+                vm.threads[tid].frames.pop();
+                vm.threads[tid].stack.truncate(.max(rdest, close_from));
+                var res_vals: vec[value::Value] = { value::Value::Bool(false), err.val };
+                deliver_results(vm, tid, [bor]res_vals, rdest, eret);
+                if (eret != value::VAR_MULTI) { restore_lua_frame_stack(vm, tid); };
+                return 0;
+            } else if (fk == heap::FRAME_XPCALL) {
+                var rdest: int = vm.threads[tid].frames[top_i].return_dest;
+                var eret: int = vm.threads[tid].frames[top_i].expected_results;
+                var msgh: value::Value = vm.threads[tid].frames[top_i].cont_val;
+                var depth_left: int = vm.threads[tid].frames[top_i].cont_a;
+                var is_guard: bol = vm.threads[tid].frames[top_i].cont_b == 1;
+                var close_from: int = vm.threads[tid].frames[top_i].base;
+                heap::close_upvalues_from(vm, tid, close_from);
+                vm.threads[tid].frames.pop();
+                if (is_guard and .len(vm.threads[tid].frames) > 0) {
+                    var below_i: int = .len(vm.threads[tid].frames) - 1;
+                    if (vm.threads[tid].frames[below_i].kind == heap::FRAME_META_CONT and vm.threads[tid].frames[below_i].cont_op == CONT_XPCALL_MSGH) {
+                        vm.threads[tid].frames.pop();
+                    };
+                };
+                if (depth_left <= 0) {
+                    var sid: int = heap::intern_str(vm, "error in error handling");
+                    var res_vals: vec[value::Value] = { value::Value::Bool(false), value::Value::Str(sid) };
+                    deliver_results(vm, tid, [bor]res_vals, rdest, eret);
+                    if (eret != value::VAR_MULTI) { restore_lua_frame_stack(vm, tid); };
+                    return 0;
+                };
+                // Push xpcall error-handler continuation + protective xpcall guard frame for msgh itself.
+                var msgh_dest: int = .len(vm.threads[tid].stack);
+                var[mut] cont: heap::CallFrame = heap::default_frame();
+                cont.kind = heap::FRAME_META_CONT;
+                cont.cont_op = CONT_XPCALL_MSGH;
+                cont.base = msgh_dest;
+                cont.return_dest = rdest;
+                cont.expected_results = eret;
+                vm.threads[tid].frames.push([mov]cont);
+
+                var[mut] guard: heap::CallFrame = heap::default_frame();
+                guard.kind = heap::FRAME_XPCALL;
+                guard.base = close_from;
+                guard.return_dest = rdest;
+                guard.expected_results = eret;
+                guard.cont_val = msgh;
+                guard.cont_a = depth_left - 1;
+                guard.cont_b = 1;
+                vm.threads[tid].frames.push([mov]guard);
+
+                var margs: vec[value::Value] = { err.val };
+                var _pc: int = push_call_frame(vm, tid, msgh, [bor]margs, msgh_dest, 1, false) || on(emsg) {
+                    vm.threads[tid].frames.pop();
+                    vm.threads[tid].frames.pop();
+                    var sid: int = heap::intern_str(vm, "error in error handling");
+                    var res_vals: vec[value::Value] = { value::Value::Bool(false), value::Value::Str(sid) };
+                    deliver_results(vm, tid, [bor]res_vals, rdest, eret);
+                    if (eret != value::VAR_MULTI) { restore_lua_frame_stack(vm, tid); };
+                    return 0;
+                };
+                return 0;
+            } else if (fk == heap::FRAME_META_CONT and vm.threads[tid].frames[top_i].cont_op == CONT_FINALIZER) {
+                // __gc error: report via warn and continue without aborting host!
+                var wmsg: str = "error in __gc metamethod (" + value_to_string_raw([bor]vm, [bor]err.val) + ")";
+                emit_warning(vm, wmsg);
+                vm.threads[tid].frames.pop();
+                return 0;
+            } else if (fk == heap::FRAME_IMPORT_CONT) {
+                // Annotate functional import chain error and pop import stack.
+                var imp_name: str = vm.threads[tid].frames[top_i].cont_str;
+                var trace_val: value::Value = vm.threads[tid].frames[top_i].cont_val;
+                if (.len(vm.func_import_stack) > 0) {
+                    vm.func_import_stack.pop();
+                };
+                if (.len(vm.func_import_active) > 0) {
+                    vm.func_import_active.pop();
+                };
+                var prev_msg: str = value_to_string_raw([bor]vm, [bor]err.val);
+                var[mut] suffix: str = "";
+                when([bor]trace_val) {
+                    is(value::Value::Str(tsid)) {
+                        suffix = value::bytes_to_str_lossy([bor]vm.strings[tsid].bytes);
+                    }
+                    * {
+                        suffix = "\n  in '" + imp_name + "'";
+                    }
+                };
+                var note: str = prev_msg + suffix;
+                var nsid: int = heap::intern_str(vm, note);
+                err.val = value::Value::Str(nsid);
+                err.msg = note;
+                vm.threads[tid].frames.pop();
+            } else if (fk == heap::FRAME_CLOSE_CONT) {
+                // Error raised inside a __close handler replaces active error; keep closing outer TBC slots.
+                vm.threads[tid].frames[top_i].cont_val = err.val;
+                vm.threads[tid].frames[top_i].cont_str = err.msg;
+                if (vm.threads[tid].frames[top_i].cont_a == 3) {
+                    vm.threads[tid].frames[top_i].cont_b = 1;
+                } else {
+                    vm.threads[tid].frames[top_i].cont_a = 1;
+                };
+                var stepped: int = step_close_cont_loop(vm, tid);
+                if (stepped == 1) { return 0; };
+                var fin_mode: int = vm.threads[tid].frames[top_i].cont_a;
+                var fin_err_v: value::Value = vm.threads[tid].frames[top_i].cont_val;
+                var fin_err_m: str = vm.threads[tid].frames[top_i].cont_str;
+                var min_s: int = vm.threads[tid].frames[top_i].base;
+                vm.threads[tid].frames.pop();
+                heap::close_upvalues_from(vm, tid, min_s);
+                if (fin_mode == 3) {
+                    finish_co_close_cont(vm, tid, true, fin_err_v);
+                    return 0;
+                };
+                vm.threads[tid].stack.truncate(min_s);
+                err = value::make_err_val(fin_err_v, fin_err_m);
+            } else if (fk == heap::FRAME_LUA) {
+                var close_from: int = .min(fbase, fva);
+                if (has_tbc_from([bor]vm, tid, close_from)) {
+                    // Run <close> handlers in LIFO order before popping this Lua frame!
+                    var[mut] cfr: heap::CallFrame = heap::default_frame();
+                    cfr.kind = heap::FRAME_CLOSE_CONT;
+                    cfr.base = close_from;
+                    cfr.cont_a = 1;
+                    cfr.cont_val = err.val;
+                    cfr.cont_str = err.msg;
+                    vm.threads[tid].frames.pop();
+                    vm.threads[tid].frames.push([mov]cfr);
+                    var stepped: int = step_close_cont_loop(vm, tid);
+                    if (stepped == 1) { return 0; };
+                    var ctop_i: int = .len(vm.threads[tid].frames) - 1;
+                    var fin_err_v: value::Value = vm.threads[tid].frames[ctop_i].cont_val;
+                    var fin_err_m: str = vm.threads[tid].frames[ctop_i].cont_str;
+                    vm.threads[tid].frames.pop();
+                    heap::close_upvalues_from(vm, tid, close_from);
+                    vm.threads[tid].stack.truncate(close_from);
+                    err = value::make_err_val(fin_err_v, fin_err_m);
+                } else {
+                    heap::close_upvalues_from(vm, tid, close_from);
+                    vm.threads[tid].frames.pop();
+                    vm.threads[tid].stack.truncate(close_from);
+                };
+            } else {
+                vm.threads[tid].frames.pop();
+            };
+        };
+    };
+    return 1;
+};
+
+pro restore_lua_frame_stack(vm[mut, bor]: heap::Vm, tid: int): non = {
+    var nf: int = .len(vm.threads[tid].frames);
+    if (nf == 0) { return; };
+    var top_i: int = nf - 1;
+    if (vm.threads[tid].frames[top_i].kind == heap::FRAME_LUA) {
+        var cid: int = vm.threads[tid].frames[top_i].closure_id;
+        var pid: int = vm.closures[cid].proto_id;
+        var need: int = vm.threads[tid].frames[top_i].base + vm.protos[pid].stack_size;
+        heap::thread_ensure_stack(vm, tid, need);
+    };
+    return;
+};
+
+// Pop a Lua frame normally and deliver its return values to the caller frame (or finish thread).
+pro vm_return_from_frame(vm[mut, bor]: heap::Vm, tid: int, results[bor]: vec[value::Value]): bol = {
+    var top_i: int = .len(vm.threads[tid].frames) - 1;
+    var rdest: int = vm.threads[tid].frames[top_i].return_dest;
+    var eret: int = vm.threads[tid].frames[top_i].expected_results;
+    var fbase: int = vm.threads[tid].frames[top_i].base;
+    var fva: int = vm.threads[tid].frames[top_i].vararg_base;
+    var close_from: int = .min(fbase, fva);
+
+    if (vm.hook_suppress_depth >= 0 and top_i <= vm.hook_suppress_depth) {
+        vm.hook_suppress_depth = -1;
+    };
+
+    heap::close_upvalues_from(vm, tid, close_from);
+    vm.threads[tid].frames.pop();
+
+    var nframes: int = .len(vm.threads[tid].frames);
+    if (nframes == 0) {
+        // Thread completed!
+        vm.threads[tid].stack.clear();
+        var[mut] ri: int = 0;
+        while (ri < .len(results)) {
+            vm.threads[tid].stack.push(results[ri]);
+            ri = ri + 1;
+        };
+        if (not vm.threads[tid].is_main and vm.threads[tid].caller_thread >= 0) {
+            var caller: int = vm.threads[tid].caller_thread;
+            vm.threads[tid].status = heap::THREAD_DEAD;
+            vm.threads[tid].caller_thread = -1;
+            vm.threads[caller].status = heap::THREAD_RUNNING;
+            vm.current_thread = caller;
+            if (.len(vm.threads[caller].frames) > 0) {
+                var ctop: int = .len(vm.threads[caller].frames) - 1;
+                if (vm.threads[caller].frames[ctop].kind == heap::FRAME_RESUME_CONT) {
+                    var is_wrap: bol = vm.threads[caller].frames[ctop].cont_a != 0;
+                    var crdest: int = vm.threads[caller].frames[ctop].return_dest;
+                    var ceret: int = vm.threads[caller].frames[ctop].expected_results;
+                    vm.threads[caller].frames.pop();
+                    var[mut] out_vals: vec[value::Value] = {};
+                    if (not is_wrap) { out_vals.push(value::Value::Bool(true)); };
+                    ri = 0;
+                    while (ri < .len(results)) { out_vals.push(results[ri]); ri = ri + 1; };
+                    deliver_results(vm, caller, [bor]out_vals, crdest, ceret);
+                    return false;
+                };
+            };
+        };
+        return true;
+    };
+
+    // Trim stack to frame start unless caller needs VAR_MULTI at rdest.
+    if (eret != value::VAR_MULTI) {
+        vm.threads[tid].stack.truncate(.max(close_from, rdest + eret));
+    };
+    deliver_results(vm, tid, results, rdest, eret);
+    if (eret != value::VAR_MULTI) {
+        restore_lua_frame_stack(vm, tid);
+    };
+    return false;
+};
+
+// Schedule one pending __gc finalizer if any are queued.
+pro vm_has_active_finalizer(vm[bor]: heap::Vm, tid: int): bol = {
+    var n: int = .len(vm.threads[tid].frames);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (vm.threads[tid].frames[i].kind == heap::FRAME_META_CONT and vm.threads[tid].frames[i].cont_op == CONT_FINALIZER) {
+            return true;
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+pro vm_maybe_run_finalizer(vm[mut, bor]: heap::Vm, tid: int): bol = {
+    if (.len(vm.pending_finalizers) == 0) { return false; };
+    if (vm_has_active_finalizer([bor]vm, tid)) { return false; };
+    var idx: int = .len(vm.pending_finalizers) - 1;
+    var fe: heap::FinalizerEntry = vm.pending_finalizers[idx];
+    vm.pending_finalizers.pop();
+    var[mut] obj_val: value::Value = value::Value::Nil;
+    if (fe.is_userdata) {
+        if (fe.obj_id >= 0 and fe.obj_id < .len(vm.userdata) and vm.userdata[fe.obj_id].alive) {
+            obj_val = value::Value::UserData(fe.obj_id);
+        };
+    } else {
+        if (fe.obj_id >= 0 and fe.obj_id < .len(vm.tables) and vm.tables[fe.obj_id].alive) {
+            obj_val = value::Value::Table(fe.obj_id);
+        };
+    };
+    if (value::is_nil([bor]obj_val)) { return false; };
+    var gc_mm: value::Value = get_meta_field([bor]vm, [bor]obj_val, value::MM_GC);
+    if (value::is_nil([bor]gc_mm)) { return false; };
+
+    var[mut] fcont: heap::CallFrame = heap::default_frame();
+    fcont.kind = heap::FRAME_META_CONT;
+    fcont.cont_op = CONT_FINALIZER;
+    fcont.base = .len(vm.threads[tid].stack);
+    vm.threads[tid].frames.push([mov]fcont);
+    var fargs: vec[value::Value] = { obj_val };
+    var fdest: int = .len(vm.threads[tid].stack);
+    var _p: int = push_call_frame(vm, tid, gc_mm, [bor]fargs, fdest, 0, false) || on(emsg) {
+        vm.threads[tid].frames.pop();
+        emit_warning(vm, "error in __gc metamethod (" + emsg + ")");
+        0
+    };
+    return true;
+};
+
+// Read RK operand (register or constant).
+fun read_rk(vm[bor]: heap::Vm, tid: int, base: int, pid: int, idx: int, is_const: bol): value::Value = {
+    if (is_const) {
+        return value::const_to_value([bor]vm.protos[pid].constants[idx]);
+    };
+    return vm.threads[tid].stack[base + idx];
+};
+
+// Push a metamethod continuation + call onto `tid`.
+pro push_meta_call(
+    vm[mut, bor]: heap::Vm,
+    tid: int,
+    cont_op: int,
+    dest: int,
+    aux_a: int,
+    aux_b: int,
+    call_info[bor]: MetaCallInfo,
+): int / str = {
+    var mdest: int = .len(vm.threads[tid].stack);
+    var[mut] cfr: heap::CallFrame = heap::default_frame();
+    cfr.kind = heap::FRAME_META_CONT;
+    cfr.cont_op = cont_op;
+    cfr.base = mdest;
+    cfr.return_dest = dest;
+    cfr.cont_a = aux_a;
+    cfr.cont_b = aux_b;
+    vm.threads[tid].frames.push([mov]cfr);
+    var exp_r: int = 1;
+    if (cont_op == CONT_DISCARD) { exp_r = 0; };
+    if (cont_op == CONT_PAIRS) { exp_r = 4; };
+    var cfn: value::Value = call_info.func;
+    var _p: int = push_call_frame(vm, tid, cfn, [bor]call_info.args, mdest, exp_r, false) || report;
+    return 0;
+};
+
+// Helper for numeric for loop comparison (step > 0: i <= limit, step < 0: i >= limit).
+fun num_for_continue_int(i: int, lim: int, step: int): bol = {
+    if (step > 0) { return i <= lim; };
+    return i >= lim;
+};
+
+fun num_for_continue_flt(i: flt, lim: flt, step: flt): bol = {
+    if (step > 0.0) { return i <= lim; };
+    return i >= lim;
+};
+
+// Handle continuation frames on top of `tid`'s frame stack.
+// Returns 0 = continue VM loop, 1 = thread completed.
+pro handle_continuation(vm[mut, bor]: heap::Vm, tid: int, dispatch: {pro (vm[mut, bor]: heap::Vm, tid: int, native_id: int, base: int, argc: int, ret_dest: int, exp_ret: int): NativeOutcome}): int / value::LuaErr = {
+    var top_i: int = .len(vm.threads[tid].frames) - 1;
+    var fk: int = vm.threads[tid].frames[top_i].kind;
+
+    if (fk == heap::FRAME_PCALL or fk == heap::FRAME_XPCALL) {
+        if (fk == heap::FRAME_XPCALL and vm.threads[tid].frames[top_i].cont_b == 1) {
+            // msgh returned normally into cont.base; pop guard and let CONT_XPCALL_MSGH finish.
+            vm.threads[tid].frames.pop();
+            return 0;
+        };
+        var rdest: int = vm.threads[tid].frames[top_i].return_dest;
+        var eret: int = vm.threads[tid].frames[top_i].expected_results;
+        var call_slot: int = vm.threads[tid].frames[top_i].base;
+        var slen: int = .len(vm.threads[tid].stack);
+        var[mut] res: vec[value::Value] = { value::Value::Bool(true) };
+        var[mut] i: int = call_slot;
+        while (i < slen) {
+            res.push(vm.threads[tid].stack[i]);
+            i = i + 1;
+        };
+        vm.threads[tid].frames.pop();
+        vm.threads[tid].stack.truncate(.max(call_slot, rdest));
+        deliver_results(vm, tid, [bor]res, rdest, eret);
+        if (eret != value::VAR_MULTI) { restore_lua_frame_stack(vm, tid); };
+        return 0;
+    };
+
+    if (fk == heap::FRAME_HOOK_CONT) {
+        vm.hook_suppress_depth = -1;
+        vm.threads[tid].frames.pop();
+        return 0;
+    };
+
+    if (fk == heap::FRAME_FOR_CONT) {
+        // Generic for iterator returned into base+4..base+4+nvars; pop continuation.
+        vm.threads[tid].frames.pop();
+        return 0;
+    };
+
+    if (fk == heap::FRAME_IMPORT_CONT) {
+        // Functional import completed: result is at frame.base (1 value), freeze & cache it!
+        var imp_key: str = vm.threads[tid].frames[top_i].cont_str;
+        var res_slot: int = vm.threads[tid].frames[top_i].base;
+        var rdest: int = vm.threads[tid].frames[top_i].return_dest;
+        var eret: int = vm.threads[tid].frames[top_i].expected_results;
+        var env_tid: int = vm.threads[tid].frames[top_i].cont_b;
+        var[mut] mod_val: value::Value = value::Value::Nil;
+        if (res_slot < .len(vm.threads[tid].stack)) {
+            mod_val = vm.threads[tid].stack[res_slot];
+        };
+        heap::deep_freeze(vm, mod_val);
+        if (env_tid >= 0) {
+            heap::deep_freeze(vm, value::Value::Table(env_tid));
+        };
+        var[mut] is_named_obj: bol = false;
+        when([bor]mod_val) {
+            is(value::Value::Table(_)) { is_named_obj = true; }
+            is(value::Value::Closure(_)) { is_named_obj = true; }
+            is(value::Value::Native(_)) { is_named_obj = true; }
+            * { }
+        };
+        if (is_named_obj) {
+            var reg_id: int = vm.registry_table;
+            var nt_val: value::Value = heap::table_raw_get_cstr([bor]vm, reg_id, "_LUNA_IMPORT_NAMES");
+            when([bor]nt_val) {
+                is(value::Value::Table(nt_id)) {
+                    var existing: value::Value = heap::table_raw_get([bor]vm, nt_id, [bor]mod_val);
+                    if (value::is_nil([bor]existing)) {
+                        var ksid: int = heap::intern_str(vm, imp_key);
+                        var _s: int = heap::table_raw_set(vm, nt_id, mod_val, value::Value::Str(ksid)) || on(_e) { 0 };
+                    };
+                }
+                * { }
+            };
+        };
+        vm.func_import_cache.insert(imp_key, mod_val);
+        if (.len(vm.func_import_stack) > 0) { vm.func_import_stack.pop(); };
+        if (.len(vm.func_import_active) > 0) { vm.func_import_active.pop(); };
+        vm.threads[tid].frames.pop();
+        var rlist: vec[value::Value] = { mod_val };
+        deliver_results(vm, tid, [bor]rlist, rdest, eret);
+        if (eret != value::VAR_MULTI) { restore_lua_frame_stack(vm, tid); };
+        return 0;
+    };
+
+    if (fk == heap::FRAME_CLOSE_CONT) {
+        var stepped: int = step_close_cont_loop(vm, tid);
+        if (stepped == 1) { return 0; };
+        var min_s: int = vm.threads[tid].frames[top_i].base;
+        var mode: int = vm.threads[tid].frames[top_i].cont_a;
+        var had_co_err: bol = vm.threads[tid].frames[top_i].cont_b != 0;
+        var err_v: value::Value = vm.threads[tid].frames[top_i].cont_val;
+        var err_m: str = vm.threads[tid].frames[top_i].cont_str;
+        var saved_ret: vec[value::Value] = vm.threads[tid].frames[top_i].cont_list;
+        vm.threads[tid].frames.pop();
+        heap::close_upvalues_from(vm, tid, min_s);
+        if (mode == 3) {
+            finish_co_close_cont(vm, tid, had_co_err, err_v);
+            return 0;
+        };
+        if (mode == 1) {
+            var _u: int = vm_raise_error(vm, value::make_err_val(err_v, err_m)) || report;
+            return 0;
+        };
+        if (mode == 2) {
+            if (vm_return_from_frame(vm, tid, [bor]saved_ret)) {
+                return 1;
+            };
+        };
+        return 0;
+    };
+
+    if (fk == heap::FRAME_META_CONT) {
+        var cop: int = vm.threads[tid].frames[top_i].cont_op;
+        var mbase: int = vm.threads[tid].frames[top_i].base;
+        var rdest: int = vm.threads[tid].frames[top_i].return_dest;
+        var xp_eret: int = vm.threads[tid].frames[top_i].expected_results;
+        var ca: int = vm.threads[tid].frames[top_i].cont_a;
+        var cb: int = vm.threads[tid].frames[top_i].cont_b;
+        var[mut] mres: value::Value = value::Value::Nil;
+        if (mbase < .len(vm.threads[tid].stack)) {
+            mres = vm.threads[tid].stack[mbase];
+        };
+        vm.threads[tid].frames.pop();
+        if (cop == CONT_STORE_ONE) {
+            heap::thread_ensure_stack(vm, tid, rdest + 1);
+            vm.threads[tid].stack[rdest] = mres;
+        } else if (cop == CONT_DISCARD or cop == CONT_FINALIZER) {
+            // Result ignored.
+        } else if (cop == CONT_METHOD) {
+            // Method metamethod returned func -> place at rdest, self already at rdest+1.
+            heap::thread_ensure_stack(vm, tid, rdest + 1);
+            vm.threads[tid].stack[rdest] = mres;
+        } else if (cop == CONT_EQ_SKIP or cop == CONT_LT_SKIP or cop == CONT_LE_SKIP) {
+            var got_b: bol = value::is_truthy([bor]mres);
+            var skip_if: bol = ca != 0;
+            if (got_b == skip_if and .len(vm.threads[tid].frames) > 0) {
+                var ptop: int = .len(vm.threads[tid].frames) - 1;
+                vm.threads[tid].frames[ptop].pc = vm.threads[tid].frames[ptop].pc + 1;
+            };
+        } else if (cop == CONT_NOT_LT_SKIP) {
+            var got_b: bol = not value::is_truthy([bor]mres);
+            var skip_if: bol = ca != 0;
+            if (got_b == skip_if and .len(vm.threads[tid].frames) > 0) {
+                var ptop: int = .len(vm.threads[tid].frames) - 1;
+                vm.threads[tid].frames[ptop].pc = vm.threads[tid].frames[ptop].pc + 1;
+            };
+        } else if (cop == CONT_CONCAT_LOOP) {
+            // mres is result of concatenating elements [ca..cb], continue leftward to ca-1.
+            heap::thread_ensure_stack(vm, tid, ca + 1);
+            vm.threads[tid].stack[ca] = mres;
+            if (ca > cb) {
+                var lhs: value::Value = vm.threads[tid].stack[ca - 1];
+                var rhs: value::Value = mres;
+                var mo: MetaOutcome = meta_concat2(vm, lhs, rhs) || on(emsg) {
+                    var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                    return 0;
+                };
+                when([bor]mo) {
+                    is(MetaOutcome::Done(cv)) {
+                        // Continue loop iteratively in a tiny helper.
+                        var[mut] cur_val: value::Value = cv;
+                        var[mut] pos: int = ca - 1;
+                        while (pos > cb) {
+                            var plhs: value::Value = vm.threads[tid].stack[pos - 1];
+                            var mo2: MetaOutcome = meta_concat2(vm, plhs, cur_val) || on(emsg) {
+                                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                                return 0;
+                            };
+                            when([bor]mo2) {
+                                is(MetaOutcome::Done(cv2)) {
+                                    cur_val = cv2;
+                                    pos = pos - 1;
+                                }
+                                is(MetaOutcome::Call(mc2)) {
+                                    var _pc: int = push_meta_call(vm, tid, CONT_CONCAT_LOOP, rdest, pos - 1, cb, [bor]mc2) || on(emsg) {
+                                        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                                        return 0;
+                                    };
+                                    return 0;
+                                }
+                                * {}
+                            };
+                        };
+                        heap::thread_ensure_stack(vm, tid, rdest + 1);
+                        vm.threads[tid].stack[rdest] = cur_val;
+                    }
+                    is(MetaOutcome::Call(mc)) {
+                        var _pc: int = push_meta_call(vm, tid, CONT_CONCAT_LOOP, rdest, ca - 1, cb, [bor]mc) || on(emsg) {
+                            var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                            return 0;
+                        };
+                    }
+                    * {}
+                };
+            } else {
+                heap::thread_ensure_stack(vm, tid, rdest + 1);
+                vm.threads[tid].stack[rdest] = mres;
+            };
+        } else if (cop == CONT_TOSTRING) {
+            when([bor]mres) {
+                is(value::Value::Str(_)) {
+                    var rlist: vec[value::Value] = { mres };
+                    deliver_results(vm, tid, [bor]rlist, rdest, ca);
+                }
+                * {
+                    var _u: int = vm_raise_error(vm, value::make_err_msg("'__tostring' must return a string")) || report;
+                }
+            };
+        } else if (cop == CONT_PAIRS) {
+            var[mut] rlist: vec[value::Value] = {};
+            var[mut] pi: int = 0;
+            while (pi < 3) {
+                if (mbase + pi < .len(vm.threads[tid].stack)) {
+                    rlist.push(vm.threads[tid].stack[mbase + pi]);
+                } else {
+                    rlist.push(value::Value::Nil);
+                };
+                pi = pi + 1;
+            };
+            deliver_results(vm, tid, [bor]rlist, rdest, ca);
+            if (ca != value::VAR_MULTI) { restore_lua_frame_stack(vm, tid); };
+        } else if (cop == CONT_XPCALL_MSGH) {
+            // msgh returned its result in stack[mbase]; deliver (false, mres).
+            var[mut] out_err: value::Value = value::Value::Nil;
+            if (mbase < .len(vm.threads[tid].stack)) {
+                out_err = vm.threads[tid].stack[mbase];
+            };
+            var rlist: vec[value::Value] = { value::Value::Bool(false), out_err };
+            deliver_results(vm, tid, [bor]rlist, rdest, xp_eret);
+            if (xp_eret != value::VAR_MULTI) { restore_lua_frame_stack(vm, tid); };
+        } else if (cop == CONT_IPAIRS_CHECK) {
+            if (value::is_nil([bor]mres)) {
+                var rlist: vec[value::Value] = { value::Value::Nil };
+                deliver_results(vm, tid, [bor]rlist, rdest, xp_eret);
+            } else {
+                var rlist: vec[value::Value] = { value::Value::Int(ca), mres };
+                deliver_results(vm, tid, [bor]rlist, rdest, xp_eret);
+            };
+            if (xp_eret != value::VAR_MULTI) { restore_lua_frame_stack(vm, tid); };
+        };
+        return 0;
+    };
+
+    if (fk == heap::FRAME_GSUB_CONT or fk == heap::FRAME_SORT_CONT or fk == heap::FRAME_FORMAT_CONT or fk == heap::FRAME_PRINT_CONT or fk == heap::FRAME_REQUIRE_CONT) {
+        // Re-enter native dispatcher with native_id = -1 (continuation signal) so stdlib resumes it.
+        var nid: int = vm.threads[tid].frames[top_i].native_id;
+        var fbase: int = vm.threads[tid].frames[top_i].base;
+        var rdest: int = vm.threads[tid].frames[top_i].return_dest;
+        var eret: int = vm.threads[tid].frames[top_i].expected_results;
+        var outcome: NativeOutcome = dispatch(vm, tid, nid, fbase, -1, rdest, eret);
+        var out_n: int = handle_native_outcome(vm, tid, [bor]outcome, fbase, rdest, eret) || report;
+        return out_n;
+    };
+
+    vm.threads[tid].frames.pop();
+    return 0;
+};
+
+pro handle_native_outcome(
+    vm[mut, bor]: heap::Vm,
+    tid: int,
+    outcome[bor]: NativeOutcome,
+    fbase: int,
+    rdest: int,
+    eret: int,
+): int / value::LuaErr = {
+    when(outcome) {
+        is(NativeOutcome::Returned(nret)) {
+            var[mut] res: vec[value::Value] = {};
+            var[mut] i: int = 0;
+            while (i < nret) {
+                if (rdest + i < .len(vm.threads[tid].stack)) {
+                    res.push(vm.threads[tid].stack[rdest + i]);
+                } else {
+                    res.push(value::Value::Nil);
+                };
+                i = i + 1;
+            };
+            if (vm_return_from_frame(vm, tid, [bor]res)) {
+                return 1;
+            };
+            return 0;
+        }
+        is(NativeOutcome::PushedFrame) {
+            return 0;
+        }
+        is(NativeOutcome::SwitchedThread(new_tid)) {
+            vm.current_thread = new_tid;
+            return 0;
+        }
+        is(NativeOutcome::Yielded(nyield)) {
+            var caller: int = vm.threads[tid].caller_thread;
+            if (vm.threads[tid].is_main or caller < 0) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg("attempt to yield from outside a coroutine")) || report;
+                return 0;
+            };
+            var[mut] yvals: vec[value::Value] = {};
+            var[mut] i: int = 0;
+            while (i < nyield) {
+                if (fbase + i < .len(vm.threads[tid].stack)) {
+                    yvals.push(vm.threads[tid].stack[fbase + i]);
+                } else {
+                    yvals.push(value::Value::Nil);
+                };
+                i = i + 1;
+            };
+            // Pop the yield native frame so resuming delivers resume-args to its caller.
+            vm.threads[tid].frames.pop();
+            vm.threads[tid].status = heap::THREAD_SUSPENDED;
+            vm.threads[tid].caller_thread = -1;
+            vm.threads[caller].status = heap::THREAD_RUNNING;
+            vm.current_thread = caller;
+            if (.len(vm.threads[caller].frames) > 0) {
+                var ctop: int = .len(vm.threads[caller].frames) - 1;
+                if (vm.threads[caller].frames[ctop].kind == heap::FRAME_RESUME_CONT) {
+                    var is_wrap: bol = vm.threads[caller].frames[ctop].cont_a != 0;
+                    var crdest: int = vm.threads[caller].frames[ctop].return_dest;
+                    var ceret: int = vm.threads[caller].frames[ctop].expected_results;
+                    vm.threads[caller].frames.pop();
+                    var[mut] out_vals: vec[value::Value] = {};
+                    if (not is_wrap) { out_vals.push(value::Value::Bool(true)); };
+                    i = 0;
+                    while (i < .len(yvals)) { out_vals.push(yvals[i]); i = i + 1; };
+                    deliver_results(vm, caller, [bor]out_vals, crdest, ceret);
+                };
+            };
+            return 0;
+        }
+        is(NativeOutcome::Raise(err)) {
+            var _u: int = vm_raise_error(vm, err) || report;
+            return 0;
+        }
+        is(NativeOutcome::Exit(code)) {
+            report value::make_err_exit(code);
+        }
+    };
+};
+
+// Main stackless VM execution loop. Runs `vm.current_thread` until completion, yield-out, or error.
+pro[exp] vm_run(vm[mut, bor]: heap::Vm, dispatch: {pro (vm[mut, bor]: heap::Vm, tid: int, native_id: int, base: int, argc: int, ret_dest: int, exp_ret: int): NativeOutcome}): vec[value::Value] / value::LuaErr = {
+    var[mut] gc_tick: int = 0;
+    while (true) {
+        var tid: int = vm.current_thread;
+        var flen: int = .len(vm.threads[tid].frames);
+        if (flen == 0) {
+            if (vm.memory_limit > 0) {
+                var _gm: int = heap::gc_maybe_collect(vm) || report;
+            };
+            return vm.threads[tid].stack;
+        };
+
+        // Periodic GC pacing, immediate memory ceiling check, and pending finalizer drain.
+        if (gc_tick >= 256 or vm.gc_request != heap::GC_REQ_NONE or (vm.memory_limit > 0 and vm.mem_bytes - vm.mem_base_bytes > vm.memory_limit)) {
+            gc_tick = 0;
+            var _g: int = heap::gc_maybe_collect(vm) || report;
+        };
+        if (.len(vm.pending_finalizers) > 0) {
+            var top_chk: int = .len(vm.threads[tid].frames) - 1;
+            if (vm.threads[tid].frames[top_chk].kind == heap::FRAME_LUA) {
+                var _fin: bol = vm_maybe_run_finalizer(vm, tid);
+            };
+        };
+
+        var top_i: int = .len(vm.threads[tid].frames) - 1;
+        var fk: int = vm.threads[tid].frames[top_i].kind;
+
+        if (fk == heap::FRAME_NATIVE) {
+            gc_tick = gc_tick + 1;
+            var nid: int = vm.threads[tid].frames[top_i].native_id;
+            var fbase: int = vm.threads[tid].frames[top_i].base;
+            var argc: int = vm.threads[tid].frames[top_i].cont_a;
+            var rdest: int = vm.threads[tid].frames[top_i].return_dest;
+            var eret: int = vm.threads[tid].frames[top_i].expected_results;
+            var outcome: NativeOutcome = dispatch(vm, tid, nid, fbase, argc, rdest, eret);
+            var done_n: int = handle_native_outcome(vm, tid, [bor]outcome, fbase, rdest, eret) || report;
+            if (done_n == 1) {
+                if (vm.memory_limit > 0) {
+                    var _gm: int = heap::gc_maybe_collect(vm) || report;
+                };
+                return vm.threads[vm.current_thread].stack;
+            };
+        } else if (fk != heap::FRAME_LUA) {
+            gc_tick = gc_tick + 1;
+            var done_c: int = handle_continuation(vm, tid, dispatch) || report;
+            if (done_c == 1) {
+                if (vm.memory_limit > 0) {
+                    var _gm: int = heap::gc_maybe_collect(vm) || report;
+                };
+                return vm.threads[vm.current_thread].stack;
+            };
+        } else {
+            var cid: int = vm.threads[tid].frames[top_i].closure_id;
+            var pid: int = vm.closures[cid].proto_id;
+            var base: int = vm.threads[tid].frames[top_i].base;
+
+            // Debug hooks (count and line) with re-entrancy suppression.
+            if (not value::is_nil([bor]vm.hook_func) and vm.hook_suppress_depth < 0) {
+                var pc: int = vm.threads[tid].frames[top_i].pc;
+                var[mut] fire_count: bol = false;
+                var[mut] fire_line: bol = false;
+                var[mut] cur_line: int = 0;
+                if (vm.hook_count > 0) {
+                    vm.hook_countdown = vm.hook_countdown - 1;
+                    if (vm.hook_countdown <= 0) {
+                        vm.hook_countdown = vm.hook_count;
+                        fire_count = true;
+                    };
+                };
+                if (vm.hook_line and pc < .len(vm.protos[pid].lines)) {
+                    cur_line = vm.protos[pid].lines[pc];
+                    if (cur_line != vm.hook_last_line or top_i != vm.hook_last_depth) {
+                        vm.hook_last_line = cur_line;
+                        vm.hook_last_depth = top_i;
+                        fire_line = true;
+                    };
+                };
+                if (fire_count or fire_line) {
+                    if (vm.fuel_enabled) {
+                        if (vm.fuel_remaining <= 0) {
+                            report value::make_err_fuel(vm.fuel_limit);
+                        };
+                        vm.fuel_remaining = vm.fuel_remaining - 1;
+                    };
+                    gc_tick = gc_tick + 1;
+                    vm.hook_suppress_depth = top_i;
+                    var[mut] hcont: heap::CallFrame = heap::default_frame();
+                    hcont.kind = heap::FRAME_HOOK_CONT;
+                    vm.threads[tid].frames.push([mov]hcont);
+                    var hfn: value::Value = vm.hook_func;
+                    var hdest: int = .len(vm.threads[tid].stack);
+                    var[mut] hargs: vec[value::Value] = {};
+                    if (fire_count) {
+                        var csid: int = heap::intern_str(vm, "count");
+                        hargs.push(value::Value::Str(csid));
+                    } else {
+                        var lsid: int = heap::intern_str(vm, "line");
+                        hargs.push(value::Value::Str(lsid));
+                        hargs.push(value::Value::Int(cur_line));
+                    };
+                    var _hp: int = push_call_frame(vm, tid, hfn, [bor]hargs, hdest, 0, false) || on(emsg) {
+                        vm.hook_suppress_depth = -1;
+                        vm.threads[tid].frames.pop();
+                        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                        0
+                    };
+                } else {
+                    var step_res: int = exec_lua_burst(vm, tid, top_i, cid, pid, base, 1) || report;
+                    if (step_res < 0) {
+                        if (vm.memory_limit > 0) {
+                            var _gm: int = heap::gc_maybe_collect(vm) || report;
+                        };
+                        return vm.threads[vm.current_thread].stack;
+                    };
+                    gc_tick = gc_tick + step_res;
+                };
+            } else {
+                var[mut] budget: int = 256 - gc_tick;
+                if (budget < 1) { budget = 1; };
+                var step_res: int = exec_lua_burst(vm, tid, top_i, cid, pid, base, budget) || report;
+                if (step_res < 0) {
+                    if (vm.memory_limit > 0) {
+                        var _gm: int = heap::gc_maybe_collect(vm) || report;
+                    };
+                    return vm.threads[vm.current_thread].stack;
+                };
+                gc_tick = gc_tick + step_res;
+            };
+        };
+    };
+    return {};
+};
+
+// Execute up to `max_steps` Lua bytecode instructions in a tight register-cached loop.
+// Returns steps executed (>= 0), or -1 if the thread completed.
+pro exec_lua_burst(
+    vm[mut, bor]: heap::Vm,
+    tid: int,
+    init_top_i: int,
+    init_cid: int,
+    init_pid: int,
+    init_base: int,
+    max_steps: int,
+): int / value::LuaErr = {
+    var[mut] top_i: int = init_top_i;
+    var[mut] cid: int = init_cid;
+    var[mut] pid: int = init_pid;
+    var[mut] base: int = init_base;
+    var[mut] code_len: int = .len(vm.protos[pid].code);
+    var[mut] pc: int = vm.threads[tid].frames[top_i].pc;
+    var fuel_on: bol = vm.fuel_enabled;
+    var[mut] fuel_left: int = vm.fuel_remaining;
+    var mem_lim: int = vm.memory_limit;
+    var[mut] steps: int = 0;
+    var[mut] stay: bol = true;
+    var[mut] slow_op: bol = false;
+    var[mut] fuel_err: bol = false;
+    var[mut] eof_ret: bol = false;
+    var[mut] frame_left: bol = false;
+
+    while (stay) {
+        if (steps >= max_steps) {
+            stay = false;
+        } else if (fuel_on and fuel_left <= 0) {
+            fuel_err = true;
+            stay = false;
+        } else if (pc < 0 or pc >= code_len) {
+            if (fuel_on) { fuel_left = fuel_left - 1; };
+            steps = steps + 1;
+            eof_ret = true;
+            stay = false;
+        } else {
+            if (fuel_on) { fuel_left = fuel_left - 1; };
+            steps = steps + 1;
+            var inst: value::Op = vm.protos[pid].code[pc];
+            pc = pc + 1;
+
+            when([bor]inst.code) {
+                is(value::Opcode::Move) {
+                    var sv: value::Value = vm.threads[tid].stack[base + inst.b];
+                    vm.threads[tid].stack[base + inst.a] = sv;
+                }
+                is(value::Opcode::LoadConst) {
+                    var kv: value::Value = value::const_to_value([bor]vm.protos[pid].constants[inst.b]);
+                    vm.threads[tid].stack[base + inst.a] = kv;
+                }
+                is(value::Opcode::LoadBool) {
+                    vm.threads[tid].stack[base + inst.a] = value::Value::Bool(inst.b != 0);
+                    if (inst.c != 0) { pc = pc + 1; };
+                }
+                is(value::Opcode::LoadNil) {
+                    var[mut] i: int = 0;
+                    while (i < inst.b) {
+                        vm.threads[tid].stack[base + inst.a + i] = value::Value::Nil;
+                        i = i + 1;
+                    };
+                }
+                is(value::Opcode::NewTable) {
+                    var ntid: int = heap::table_new(vm, inst.b, inst.c);
+                    vm.threads[tid].stack[base + inst.a] = value::Value::Table(ntid);
+                    if (mem_lim > 0 and vm.mem_bytes - vm.mem_base_bytes > mem_lim) {
+                        stay = false;
+                    };
+                }
+                is(value::Opcode::GetTable) {
+                    var tbl: value::Value = vm.threads[tid].stack[base + inst.b];
+                    var[mut] key: value::Value = value::Value::Nil;
+                    if (inst.kc) { key = value::const_to_value([bor]vm.protos[pid].constants[inst.c]); }
+                    else { key = vm.threads[tid].stack[base + inst.c]; };
+                    var[mut] handled: bol = false;
+                    when([bor]tbl) {
+                        is(value::Value::Table(tbl_id)) {
+                            if (not vm.tables[tbl_id].intercept_all and vm.tables[tbl_id].weak_mode == heap::WEAK_NONE) {
+                                when([bor]key) {
+                                    is(value::Value::Int(idx)) {
+                                        if (idx >= 1 and idx <= .len(vm.tables[tbl_id].array)) {
+                                            var av: value::Value = vm.tables[tbl_id].array[idx - 1];
+                                            if (not value::is_nil([bor]av) or vm.tables[tbl_id].metatable < 0) {
+                                                vm.threads[tid].stack[base + inst.a] = av;
+                                                handled = true;
+                                            };
+                                        };
+                                    }
+                                    * {}
+                                };
+                            };
+                        }
+                        * {}
+                    };
+                    if (not handled) { slow_op = true; stay = false; };
+                }
+                is(value::Opcode::SetTable) {
+                    var tbl: value::Value = vm.threads[tid].stack[base + inst.a];
+                    var[mut] key: value::Value = value::Value::Nil;
+                    if (inst.kb) { key = value::const_to_value([bor]vm.protos[pid].constants[inst.b]); }
+                    else { key = vm.threads[tid].stack[base + inst.b]; };
+                    var[mut] vv: value::Value = value::Value::Nil;
+                    if (inst.kc) { vv = value::const_to_value([bor]vm.protos[pid].constants[inst.c]); }
+                    else { vv = vm.threads[tid].stack[base + inst.c]; };
+                    var[mut] handled: bol = false;
+                    when([bor]tbl) {
+                        is(value::Value::Table(tbl_id)) {
+                            if (not vm.tables[tbl_id].readonly and not vm.tables[tbl_id].intercept_all and vm.tables[tbl_id].weak_mode == heap::WEAK_NONE) {
+                                when([bor]key) {
+                                    is(value::Value::Int(idx)) {
+                                        var alen: int = .len(vm.tables[tbl_id].array);
+                                        if (idx >= 1 and idx <= alen) {
+                                            var existing: value::Value = vm.tables[tbl_id].array[idx - 1];
+                                            if (not value::is_nil([bor]existing) or vm.tables[tbl_id].metatable < 0) {
+                                                vm.tables[tbl_id].array[idx - 1] = vv;
+                                                handled = true;
+                                            };
+                                        } else if (idx == alen + 1 and not value::is_nil([bor]vv) and vm.tables[tbl_id].metatable < 0 and vm.tables[tbl_id].map_count == 0) {
+                                            vm.tables[tbl_id].array.push(vv);
+                                            heap::charge_mem(vm, 16);
+                                            handled = true;
+                                            if (mem_lim > 0 and vm.mem_bytes - vm.mem_base_bytes > mem_lim) {
+                                                stay = false;
+                                            };
+                                        };
+                                    }
+                                    * {}
+                                };
+                            };
+                        }
+                        * {}
+                    };
+                    if (not handled) { slow_op = true; stay = false; };
+                }
+                is(value::Opcode::Call) {
+                    var fn_slot: int = base + inst.a;
+                    var fn_val: value::Value = vm.threads[tid].stack[fn_slot];
+                    var[mut] nargs: int = inst.b;
+                    if (nargs == value::VAR_MULTI) {
+                        nargs = .len(vm.threads[tid].stack) - (fn_slot + 1);
+                        if (nargs < 0) { nargs = 0; };
+                    };
+                    var[mut] fast_done: bol = false;
+                    when([bor]fn_val) {
+                        is(value::Value::Closure(callee_cid)) {
+                            var callee_pid: int = vm.closures[callee_cid].proto_id;
+                            var nparams: int = vm.protos[callee_pid].num_params;
+                            if ((not vm.protos[callee_pid].is_vararg or nargs <= nparams) and .len(vm.threads[tid].frames) < vm.threads[tid].max_call_depth) {
+                                var frame_need: int = base + vm.protos[pid].stack_size;
+                                heap::thread_ensure_stack(vm, tid, frame_need);
+                                vm.threads[tid].frames[top_i].pc = pc;
+                                var stack_sz: int = vm.protos[callee_pid].stack_size;
+                                var reg_base: int = .len(vm.threads[tid].stack);
+                                heap::thread_ensure_stack(vm, tid, reg_base + stack_sz);
+                                var copy_n: int = .min(nargs, nparams);
+                                var[mut] pi: int = 0;
+                                while (pi < copy_n) {
+                                    vm.threads[tid].stack[reg_base + pi] = vm.threads[tid].stack[fn_slot + 1 + pi];
+                                    pi = pi + 1;
+                                };
+                                while (pi < stack_sz) {
+                                    vm.threads[tid].stack[reg_base + pi] = value::Value::Nil;
+                                    pi = pi + 1;
+                                };
+                                var[mut] fr: heap::CallFrame = heap::default_frame();
+                                fr.kind = heap::FRAME_LUA;
+                                fr.closure_id = callee_cid;
+                                fr.base = reg_base;
+                                fr.pc = 0;
+                                fr.expected_results = inst.c;
+                                fr.return_dest = fn_slot;
+                                fr.vararg_base = reg_base;
+                                fr.vararg_count = 0;
+                                fr.is_tail = false;
+                                vm.threads[tid].frames.push([mov]fr);
+                                top_i = .len(vm.threads[tid].frames) - 1;
+                                cid = callee_cid;
+                                pid = callee_pid;
+                                base = reg_base;
+                                code_len = .len(vm.protos[callee_pid].code);
+                                pc = 0;
+                                fast_done = true;
+                            };
+                        }
+                        is(value::Value::Native(callee_nid)) {
+                            if (.len(vm.threads[tid].frames) < vm.threads[tid].max_call_depth) {
+                                var frame_need: int = base + vm.protos[pid].stack_size;
+                                heap::thread_ensure_stack(vm, tid, frame_need);
+                                vm.threads[tid].frames[top_i].pc = pc;
+                                var frame_start: int = .len(vm.threads[tid].stack);
+                                heap::thread_ensure_stack(vm, tid, frame_start + nargs);
+                                var[mut] ai: int = 0;
+                                while (ai < nargs) {
+                                    vm.threads[tid].stack[frame_start + ai] = vm.threads[tid].stack[fn_slot + 1 + ai];
+                                    ai = ai + 1;
+                                };
+                                var[mut] fr: heap::CallFrame = heap::default_frame();
+                                fr.kind = heap::FRAME_NATIVE;
+                                fr.native_id = callee_nid;
+                                fr.base = frame_start;
+                                fr.cont_a = nargs;
+                                fr.expected_results = inst.c;
+                                fr.return_dest = fn_slot;
+                                fr.vararg_base = frame_start;
+                                fr.is_tail = false;
+                                vm.threads[tid].frames.push([mov]fr);
+                                frame_left = true;
+                                stay = false;
+                                fast_done = true;
+                            };
+                        }
+                        * {}
+                    };
+                    if (not fast_done) { slow_op = true; stay = false; };
+                }
+                is(value::Opcode::Return) {
+                    var rstart: int = base + inst.a;
+                    var cur_slen: int = .len(vm.threads[tid].stack);
+                    var[mut] nret: int = inst.b;
+                    if (nret == value::VAR_MULTI) {
+                        nret = cur_slen - rstart;
+                        if (nret < 0) { nret = 0; };
+                    };
+                    var fva: int = vm.threads[tid].frames[top_i].vararg_base;
+                    var close_from: int = .min(base, fva);
+                    var[mut] fast_ret: bol = false;
+                    if (top_i > 0 and not has_tbc_from([bor]vm, tid, close_from)) {
+                        var rdest: int = vm.threads[tid].frames[top_i].return_dest;
+                        var eret: int = vm.threads[tid].frames[top_i].expected_results;
+                        if (rdest <= rstart) {
+                            if (vm.hook_suppress_depth >= 0 and top_i <= vm.hook_suppress_depth) {
+                                vm.hook_suppress_depth = -1;
+                            };
+                            if (.len(vm.threads[tid].open_upvalues) > 0) {
+                                heap::close_upvalues_from(vm, tid, close_from);
+                            };
+                            vm.threads[tid].frames.pop();
+                            if (eret == value::VAR_MULTI) {
+                                if (rdest + nret > cur_slen) {
+                                    heap::thread_ensure_stack(vm, tid, rdest + nret);
+                                };
+                                var[mut] ri: int = 0;
+                                while (ri < nret) {
+                                    if (rstart + ri < cur_slen) {
+                                        vm.threads[tid].stack[rdest + ri] = vm.threads[tid].stack[rstart + ri];
+                                    } else {
+                                        vm.threads[tid].stack[rdest + ri] = value::Value::Nil;
+                                    };
+                                    ri = ri + 1;
+                                };
+                                vm.threads[tid].stack.truncate(rdest + nret);
+                            } else {
+                                if (rdest + eret > cur_slen) {
+                                    heap::thread_ensure_stack(vm, tid, rdest + eret);
+                                };
+                                var[mut] ri: int = 0;
+                                while (ri < eret) {
+                                    if (ri < nret and rstart + ri < cur_slen) {
+                                        vm.threads[tid].stack[rdest + ri] = vm.threads[tid].stack[rstart + ri];
+                                    } else {
+                                        vm.threads[tid].stack[rdest + ri] = value::Value::Nil;
+                                    };
+                                    ri = ri + 1;
+                                };
+                                vm.threads[tid].stack.truncate(.max(close_from, rdest + eret));
+                                restore_lua_frame_stack(vm, tid);
+                            };
+                            var next_top: int = .len(vm.threads[tid].frames) - 1;
+                            if (vm.threads[tid].frames[next_top].kind == heap::FRAME_LUA) {
+                                top_i = next_top;
+                                cid = vm.threads[tid].frames[next_top].closure_id;
+                                pid = vm.closures[cid].proto_id;
+                                base = vm.threads[tid].frames[next_top].base;
+                                code_len = .len(vm.protos[pid].code);
+                                pc = vm.threads[tid].frames[next_top].pc;
+                            } else {
+                                frame_left = true;
+                                stay = false;
+                            };
+                            fast_ret = true;
+                        };
+                    };
+                    if (not fast_ret) { slow_op = true; stay = false; };
+                }
+                is(value::Opcode::Jump) {
+                    if (inst.a > 0 and has_tbc_from([bor]vm, tid, base + (inst.a - 1))) {
+                        slow_op = true;
+                        stay = false;
+                    } else {
+                        pc = pc + inst.b;
+                        if (inst.a > 0 and .len(vm.threads[tid].open_upvalues) > 0) {
+                            heap::close_upvalues_from(vm, tid, base + (inst.a - 1));
+                        };
+                    };
+                }
+                is(value::Opcode::Test) {
+                    var tv: value::Value = vm.threads[tid].stack[base + inst.a];
+                    var truth: bol = value::is_truthy([bor]tv);
+                    var want: bol = inst.b != 0;
+                    if (truth == want) { pc = pc + 1; };
+                }
+                is(value::Opcode::TestSet) {
+                    var tv: value::Value = vm.threads[tid].stack[base + inst.b];
+                    var truth: bol = value::is_truthy([bor]tv);
+                    var want: bol = inst.c != 0;
+                    if (truth == want) { pc = pc + 1; }
+                    else { vm.threads[tid].stack[base + inst.a] = tv; };
+                }
+                is(value::Opcode::NumForLoop) {
+                    var b0: int = base + inst.a;
+                    var cur_v: value::Value = vm.threads[tid].stack[b0];
+                    var lim_v: value::Value = vm.threads[tid].stack[b0 + 1];
+                    var step_v: value::Value = vm.threads[tid].stack[b0 + 2];
+                    when([bor]cur_v) {
+                        is(value::Value::Int(ci)) {
+                            var[mut] li: int = 0;
+                            var[mut] si: int = 0;
+                            when([bor]lim_v) { is(value::Value::Int(x)) { li = x; } * {} };
+                            when([bor]step_v) { is(value::Value::Int(x)) { si = x; } * {} };
+                            var[mut] can_step: bol = false;
+                            if (si > 0) {
+                                var rem: int = .wrapping_sub(li, ci);
+                                if (not .ult(rem, si)) { can_step = true; };
+                            } else {
+                                var rem: int = .wrapping_sub(ci, li);
+                                var neg_s: int = .wrapping_sub(0, si);
+                                if (not .ult(rem, neg_s)) { can_step = true; };
+                            };
+                            if (can_step) {
+                                var nxt: int = .wrapping_add(ci, si);
+                                vm.threads[tid].stack[b0] = value::Value::Int(nxt);
+                                vm.threads[tid].stack[b0 + 3] = value::Value::Int(nxt);
+                                pc = pc + inst.b;
+                            };
+                        }
+                        is(value::Value::Float(cf)) {
+                            var[mut] lf: flt = 0.0;
+                            var[mut] sf: flt = 0.0;
+                            when([bor]lim_v) { is(value::Value::Float(x)) { lf = x; } * {} };
+                            when([bor]step_v) { is(value::Value::Float(x)) { sf = x; } * {} };
+                            var nxt: flt = cf + sf;
+                            if (num_for_continue_flt(nxt, lf, sf)) {
+                                vm.threads[tid].stack[b0] = value::Value::Float(nxt);
+                                vm.threads[tid].stack[b0 + 3] = value::Value::Float(nxt);
+                                pc = pc + inst.b;
+                            };
+                        }
+                        * {}
+                    };
+                }
+                is(value::Opcode::GenForLoop) {
+                    var b0: int = base + inst.a;
+                    var first_var: value::Value = vm.threads[tid].stack[b0 + 4];
+                    if (not value::is_nil([bor]first_var)) {
+                        vm.threads[tid].stack[b0 + 2] = first_var;
+                        pc = pc + inst.b;
+                    };
+                }
+                is(value::Opcode::GetUpval) {
+                    var uid: int = vm.closures[cid].upvalues[inst.b];
+                    var uv: value::Value = heap::upvalue_get([bor]vm, uid);
+                    vm.threads[tid].stack[base + inst.a] = uv;
+                }
+                is(value::Opcode::SetUpval) {
+                    var uid: int = vm.closures[cid].upvalues[inst.a];
+                    var vv: value::Value = vm.threads[tid].stack[base + inst.b];
+                    heap::upvalue_set(vm, uid, vv);
+                }
+                is(value::Opcode::Eq) {
+                    var[mut] lv: value::Value = value::Value::Nil;
+                    if (inst.kb) { lv = value::const_to_value([bor]vm.protos[pid].constants[inst.b]); }
+                    else { lv = vm.threads[tid].stack[base + inst.b]; };
+                    var[mut] rv: value::Value = value::Value::Nil;
+                    if (inst.kc) { rv = value::const_to_value([bor]vm.protos[pid].constants[inst.c]); }
+                    else { rv = vm.threads[tid].stack[base + inst.c]; };
+                    var[mut] handled: bol = false;
+                    var[mut] eq_res: bol = false;
+                    when([bor]lv) {
+                        is(value::Value::Int(a)) {
+                            when([bor]rv) {
+                                is(value::Value::Int(b)) { eq_res = a == b; handled = true; }
+                                * {}
+                            };
+                        }
+                        is(value::Value::Str(a)) {
+                            when([bor]rv) {
+                                is(value::Value::Str(b)) {
+                                    if (a == b) {
+                                        eq_res = true;
+                                        handled = true;
+                                    } else if (vm.strings[a].hash != vm.strings[b].hash) {
+                                        eq_res = false;
+                                        handled = true;
+                                    };
+                                }
+                                * {}
+                            };
+                        }
+                        * {}
+                    };
+                    if (handled) {
+                        if (eq_res == (inst.a != 0)) { pc = pc + 1; };
+                    } else {
+                        slow_op = true;
+                        stay = false;
+                    };
+                }
+                is(value::Opcode::Less) {
+                    var[mut] lv: value::Value = value::Value::Nil;
+                    if (inst.kb) { lv = value::const_to_value([bor]vm.protos[pid].constants[inst.b]); }
+                    else { lv = vm.threads[tid].stack[base + inst.b]; };
+                    var[mut] rv: value::Value = value::Value::Nil;
+                    if (inst.kc) { rv = value::const_to_value([bor]vm.protos[pid].constants[inst.c]); }
+                    else { rv = vm.threads[tid].stack[base + inst.c]; };
+                    var[mut] handled: bol = false;
+                    var[mut] lt_res: bol = false;
+                    when([bor]lv) {
+                        is(value::Value::Int(a)) {
+                            when([bor]rv) {
+                                is(value::Value::Int(b)) { lt_res = a < b; handled = true; }
+                                * {}
+                            };
+                        }
+                        is(value::Value::Float(a)) {
+                            when([bor]rv) {
+                                is(value::Value::Float(b)) { lt_res = a < b; handled = true; }
+                                * {}
+                            };
+                        }
+                        * {}
+                    };
+                    if (handled) {
+                        if (lt_res == (inst.a != 0)) { pc = pc + 1; };
+                    } else {
+                        slow_op = true;
+                        stay = false;
+                    };
+                }
+                is(value::Opcode::LessEq) {
+                    var[mut] lv: value::Value = value::Value::Nil;
+                    if (inst.kb) { lv = value::const_to_value([bor]vm.protos[pid].constants[inst.b]); }
+                    else { lv = vm.threads[tid].stack[base + inst.b]; };
+                    var[mut] rv: value::Value = value::Value::Nil;
+                    if (inst.kc) { rv = value::const_to_value([bor]vm.protos[pid].constants[inst.c]); }
+                    else { rv = vm.threads[tid].stack[base + inst.c]; };
+                    var[mut] handled: bol = false;
+                    var[mut] le_res: bol = false;
+                    when([bor]lv) {
+                        is(value::Value::Int(a)) {
+                            when([bor]rv) {
+                                is(value::Value::Int(b)) { le_res = a <= b; handled = true; }
+                                * {}
+                            };
+                        }
+                        is(value::Value::Float(a)) {
+                            when([bor]rv) {
+                                is(value::Value::Float(b)) { le_res = a <= b; handled = true; }
+                                * {}
+                            };
+                        }
+                        * {}
+                    };
+                    if (handled) {
+                        if (le_res == (inst.a != 0)) { pc = pc + 1; };
+                    } else {
+                        slow_op = true;
+                        stay = false;
+                    };
+                }
+                is(value::Opcode::Not) {
+                    var sv: value::Value = vm.threads[tid].stack[base + inst.b];
+                    vm.threads[tid].stack[base + inst.a] = value::Value::Bool(not value::is_truthy([bor]sv));
+                }
+                is(value::Opcode::Minus) {
+                    var sv: value::Value = vm.threads[tid].stack[base + inst.b];
+                    var[mut] handled: bol = false;
+                    when([bor]sv) {
+                        is(value::Value::Int(a)) {
+                            vm.threads[tid].stack[base + inst.a] = value::Value::Int(.wrapping_sub(0, a));
+                            handled = true;
+                        }
+                        is(value::Value::Float(a)) {
+                            vm.threads[tid].stack[base + inst.a] = value::Value::Float(value::flt_neg(a));
+                            handled = true;
+                        }
+                        * {}
+                    };
+                    if (not handled) { slow_op = true; stay = false; };
+                }
+                is(value::Opcode::Add) {
+                    var[mut] lv: value::Value = value::Value::Nil;
+                    if (inst.kb) { lv = value::const_to_value([bor]vm.protos[pid].constants[inst.b]); }
+                    else { lv = vm.threads[tid].stack[base + inst.b]; };
+                    var[mut] rv: value::Value = value::Value::Nil;
+                    if (inst.kc) { rv = value::const_to_value([bor]vm.protos[pid].constants[inst.c]); }
+                    else { rv = vm.threads[tid].stack[base + inst.c]; };
+                    var[mut] handled: bol = false;
+                    when([bor]lv) {
+                        is(value::Value::Int(a)) {
+                            when([bor]rv) {
+                                is(value::Value::Int(b)) {
+                                    vm.threads[tid].stack[base + inst.a] = value::Value::Int(.wrapping_add(a, b));
+                                    handled = true;
+                                }
+                                is(value::Value::Float(b)) {
+                                    vm.threads[tid].stack[base + inst.a] = value::Value::Float(.int_to_flt(a) + b);
+                                    handled = true;
+                                }
+                                * {}
+                            };
+                        }
+                        is(value::Value::Float(a)) {
+                            when([bor]rv) {
+                                is(value::Value::Float(b)) {
+                                    vm.threads[tid].stack[base + inst.a] = value::Value::Float(a + b);
+                                    handled = true;
+                                }
+                                is(value::Value::Int(b)) {
+                                    vm.threads[tid].stack[base + inst.a] = value::Value::Float(a + .int_to_flt(b));
+                                    handled = true;
+                                }
+                                * {}
+                            };
+                        }
+                        * {}
+                    };
+                    if (not handled) { slow_op = true; stay = false; };
+                }
+                is(value::Opcode::Sub) {
+                    var[mut] lv: value::Value = value::Value::Nil;
+                    if (inst.kb) { lv = value::const_to_value([bor]vm.protos[pid].constants[inst.b]); }
+                    else { lv = vm.threads[tid].stack[base + inst.b]; };
+                    var[mut] rv: value::Value = value::Value::Nil;
+                    if (inst.kc) { rv = value::const_to_value([bor]vm.protos[pid].constants[inst.c]); }
+                    else { rv = vm.threads[tid].stack[base + inst.c]; };
+                    var[mut] handled: bol = false;
+                    when([bor]lv) {
+                        is(value::Value::Int(a)) {
+                            when([bor]rv) {
+                                is(value::Value::Int(b)) {
+                                    vm.threads[tid].stack[base + inst.a] = value::Value::Int(.wrapping_sub(a, b));
+                                    handled = true;
+                                }
+                                is(value::Value::Float(b)) {
+                                    vm.threads[tid].stack[base + inst.a] = value::Value::Float(.int_to_flt(a) - b);
+                                    handled = true;
+                                }
+                                * {}
+                            };
+                        }
+                        is(value::Value::Float(a)) {
+                            when([bor]rv) {
+                                is(value::Value::Float(b)) {
+                                    vm.threads[tid].stack[base + inst.a] = value::Value::Float(a - b);
+                                    handled = true;
+                                }
+                                is(value::Value::Int(b)) {
+                                    vm.threads[tid].stack[base + inst.a] = value::Value::Float(a - .int_to_flt(b));
+                                    handled = true;
+                                }
+                                * {}
+                            };
+                        }
+                        * {}
+                    };
+                    if (not handled) { slow_op = true; stay = false; };
+                }
+                is(value::Opcode::Mul) {
+                    var[mut] lv: value::Value = value::Value::Nil;
+                    if (inst.kb) { lv = value::const_to_value([bor]vm.protos[pid].constants[inst.b]); }
+                    else { lv = vm.threads[tid].stack[base + inst.b]; };
+                    var[mut] rv: value::Value = value::Value::Nil;
+                    if (inst.kc) { rv = value::const_to_value([bor]vm.protos[pid].constants[inst.c]); }
+                    else { rv = vm.threads[tid].stack[base + inst.c]; };
+                    var[mut] handled: bol = false;
+                    when([bor]lv) {
+                        is(value::Value::Int(a)) {
+                            when([bor]rv) {
+                                is(value::Value::Int(b)) {
+                                    vm.threads[tid].stack[base + inst.a] = value::Value::Int(.wrapping_mul(a, b));
+                                    handled = true;
+                                }
+                                is(value::Value::Float(b)) {
+                                    vm.threads[tid].stack[base + inst.a] = value::Value::Float(.int_to_flt(a) * b);
+                                    handled = true;
+                                }
+                                * {}
+                            };
+                        }
+                        is(value::Value::Float(a)) {
+                            when([bor]rv) {
+                                is(value::Value::Float(b)) {
+                                    vm.threads[tid].stack[base + inst.a] = value::Value::Float(a * b);
+                                    handled = true;
+                                }
+                                is(value::Value::Int(b)) {
+                                    vm.threads[tid].stack[base + inst.a] = value::Value::Float(a * .int_to_flt(b));
+                                    handled = true;
+                                }
+                                * {}
+                            };
+                        }
+                        * {}
+                    };
+                    if (not handled) { slow_op = true; stay = false; };
+                }
+                * {
+                    slow_op = true;
+                    stay = false;
+                }
+            };
+        };
+    };
+
+    vm.fuel_remaining = fuel_left;
+    if (fuel_err) {
+        vm.threads[tid].frames[top_i].pc = pc;
+        report value::make_err_fuel(vm.fuel_limit);
+    };
+    if (eof_ret) {
+        vm.threads[tid].frames[top_i].pc = pc;
+        var empty: vec[value::Value] = {};
+        if (vm_return_from_frame(vm, tid, [bor]empty)) { return -1; };
+        return steps;
+    };
+    if (slow_op) {
+        var slow_pc: int = pc - 1;
+        vm.threads[tid].frames[top_i].pc = slow_pc;
+        var sdone: int = exec_lua_slow(vm, tid, top_i, cid, pid, slow_pc, base) || report;
+        if (sdone == 1) { return -1; };
+        return steps;
+    };
+    if (not frame_left) {
+        vm.threads[tid].frames[top_i].pc = pc;
+    };
+    return steps;
+};
+
+// Execute a slow-path or metamethod-capable Lua bytecode instruction at `pc`.
+pro exec_lua_slow(vm[mut, bor]: heap::Vm, tid: int, top_i: int, cid: int, pid: int, pc: int, base: int): int / value::LuaErr = {
+    var inst: value::Op = vm.protos[pid].code[pc];
+    vm.threads[tid].frames[top_i].pc = pc + 1;
+
+    when([bor]inst.code) {
+        is(value::Opcode::GetTable) {
+            var tbl: value::Value = vm.threads[tid].stack[base + inst.b];
+            var key: value::Value = read_rk([bor]vm, tid, base, pid, inst.c, inst.kc);
+            var mo: MetaOutcome = meta_index([bor]vm, tbl, key) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+            when([bor]mo) {
+                is(MetaOutcome::Done(rv)) { vm.threads[tid].stack[base + inst.a] = rv; }
+                is(MetaOutcome::Call(mc)) {
+                    var _p: int = push_meta_call(vm, tid, CONT_STORE_ONE, base + inst.a, 0, 0, [bor]mc) || on(emsg) {
+                        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                        return 0;
+                    };
+                }
+                * {}
+            };
+        }
+        is(value::Opcode::SetTable) {
+            var tbl: value::Value = vm.threads[tid].stack[base + inst.a];
+            var key: value::Value = read_rk([bor]vm, tid, base, pid, inst.b, inst.kb);
+            var vv: value::Value = read_rk([bor]vm, tid, base, pid, inst.c, inst.kc);
+            var mo: MetaOutcome = meta_newindex(vm, tbl, key, vv) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+            when([bor]mo) {
+                is(MetaOutcome::Call(mc)) {
+                    var _p: int = push_meta_call(vm, tid, CONT_DISCARD, base, 0, 0, [bor]mc) || on(emsg) {
+                        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                        return 0;
+                    };
+                }
+                * {}
+            };
+        }
+        is(value::Opcode::GetUptable) {
+            var uv_id: int = vm.closures[cid].upvalues[inst.b];
+            var tbl: value::Value = heap::upvalue_get([bor]vm, uv_id);
+            var key: value::Value = read_rk([bor]vm, tid, base, pid, inst.c, inst.kc);
+            var mo: MetaOutcome = meta_index([bor]vm, tbl, key) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+            when([bor]mo) {
+                is(MetaOutcome::Done(rv)) { vm.threads[tid].stack[base + inst.a] = rv; }
+                is(MetaOutcome::Call(mc)) {
+                    var _p: int = push_meta_call(vm, tid, CONT_STORE_ONE, base + inst.a, 0, 0, [bor]mc) || on(emsg) {
+                        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                        return 0;
+                    };
+                }
+                * {}
+            };
+        }
+        is(value::Opcode::SetUptable) {
+            var uv_id: int = vm.closures[cid].upvalues[inst.a];
+            var tbl: value::Value = heap::upvalue_get([bor]vm, uv_id);
+            var key: value::Value = read_rk([bor]vm, tid, base, pid, inst.b, inst.kb);
+            var vv: value::Value = read_rk([bor]vm, tid, base, pid, inst.c, inst.kc);
+            var mo: MetaOutcome = meta_newindex(vm, tbl, key, vv) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+            when([bor]mo) {
+                is(MetaOutcome::Call(mc)) {
+                    var _p: int = push_meta_call(vm, tid, CONT_DISCARD, base, 0, 0, [bor]mc) || on(emsg) {
+                        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                        return 0;
+                    };
+                }
+                * {}
+            };
+        }
+        is(value::Opcode::SetList) {
+            var tbl_v: value::Value = vm.threads[tid].stack[base + inst.a];
+            var idx_v: value::Value = vm.threads[tid].stack[base + inst.a + 1];
+            var[mut] tbl_id: int = -1;
+            when([bor]tbl_v) { is(value::Value::Table(x)) { tbl_id = x; } * {} };
+            var[mut] start_idx: int = 0;
+            when([bor]idx_v) { is(value::Value::Int(x)) { start_idx = x; } * {} };
+            var[mut] cnt: int = inst.b;
+            if (cnt == value::VAR_MULTI) {
+                cnt = .len(vm.threads[tid].stack) - (base + inst.a + 2);
+                if (cnt < 0) { cnt = 0; };
+            };
+            var[mut] i: int = 0;
+            while (i < cnt) {
+                var ev: value::Value = vm.threads[tid].stack[base + inst.a + 2 + i];
+                var _s: int = heap::table_raw_set(vm, tbl_id, value::Value::Int(start_idx + i + 1), ev) || on(emsg) {
+                    var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                    return 0;
+                };
+                i = i + 1;
+            };
+            vm.threads[tid].stack[base + inst.a + 1] = value::Value::Int(start_idx + cnt);
+            var frame_need: int = base + vm.protos[pid].stack_size;
+            if (.len(vm.threads[tid].stack) > frame_need) {
+                vm.threads[tid].stack.truncate(frame_need);
+            } else {
+                heap::thread_ensure_stack(vm, tid, frame_need);
+            };
+        }
+        is(value::Opcode::Call) {
+            var fn_slot: int = base + inst.a;
+            var fn_val: value::Value = vm.threads[tid].stack[fn_slot];
+            var[mut] nargs: int = inst.b;
+            if (nargs == value::VAR_MULTI) {
+                nargs = .len(vm.threads[tid].stack) - (fn_slot + 1);
+                if (nargs < 0) { nargs = 0; };
+            };
+            var[mut] cargs: vec[value::Value] = {};
+            var[mut] i: int = 0;
+            while (i < nargs) {
+                cargs.push(vm.threads[tid].stack[fn_slot + 1 + i]);
+                i = i + 1;
+            };
+            var frame_need: int = base + vm.protos[pid].stack_size;
+            heap::thread_ensure_stack(vm, tid, frame_need);
+            var _p: int = push_call_frame(vm, tid, fn_val, [bor]cargs, fn_slot, inst.c, false) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+        }
+        is(value::Opcode::TailCall) {
+            var fn_slot: int = base + inst.a;
+            var fn_val: value::Value = vm.threads[tid].stack[fn_slot];
+            var[mut] nargs: int = inst.b;
+            if (nargs == value::VAR_MULTI) {
+                nargs = .len(vm.threads[tid].stack) - (fn_slot + 1);
+                if (nargs < 0) { nargs = 0; };
+            };
+            var[mut] cargs: vec[value::Value] = {};
+            var[mut] i: int = 0;
+            while (i < nargs) {
+                cargs.push(vm.threads[tid].stack[fn_slot + 1 + i]);
+                i = i + 1;
+            };
+            var _p: int = push_call_frame(vm, tid, fn_val, [bor]cargs, fn_slot, value::VAR_MULTI, true) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+        }
+        is(value::Opcode::Return) {
+            var rstart: int = base + inst.a;
+            var[mut] nret: int = inst.b;
+            if (nret == value::VAR_MULTI) {
+                nret = .len(vm.threads[tid].stack) - rstart;
+                if (nret < 0) { nret = 0; };
+            };
+            var[mut] rvals: vec[value::Value] = {};
+            var[mut] i: int = 0;
+            while (i < nret) {
+                if (rstart + i < .len(vm.threads[tid].stack)) {
+                    rvals.push(vm.threads[tid].stack[rstart + i]);
+                } else {
+                    rvals.push(value::Value::Nil);
+                };
+                i = i + 1;
+            };
+            var fva: int = vm.threads[tid].frames[top_i].vararg_base;
+            var close_from: int = .min(base, fva);
+            if (has_tbc_from([bor]vm, tid, close_from)) {
+                var[mut] cfr: heap::CallFrame = heap::default_frame();
+                cfr.kind = heap::FRAME_CLOSE_CONT;
+                cfr.base = close_from;
+                cfr.cont_a = 2;
+                cfr.cont_val = value::Value::Nil;
+                cfr.cont_list = [mov]rvals;
+                vm.threads[tid].frames.push([mov]cfr);
+                var cdest: int = .len(vm.threads[tid].stack);
+                var stepped: int = step_close_tbc(vm, tid, close_from, value::Value::Nil, cdest) || on(cmsg) {
+                    vm.threads[tid].frames.pop();
+                    var _u: int = vm_raise_error(vm, value::make_err_msg(cmsg)) || report;
+                    return 0;
+                };
+                if (stepped == 1) { return 0; };
+                var saved_r: vec[value::Value] = vm.threads[tid].frames[.len(vm.threads[tid].frames) - 1].cont_list;
+                vm.threads[tid].frames.pop();
+                if (vm_return_from_frame(vm, tid, [bor]saved_r)) { return 1; };
+                return 0;
+            };
+            if (vm_return_from_frame(vm, tid, [bor]rvals)) { return 1; };
+            return 0;
+        }
+        is(value::Opcode::Varargs) {
+            var va_base: int = vm.threads[tid].frames[top_i].vararg_base;
+            var va_cnt: int = vm.threads[tid].frames[top_i].vararg_count;
+            var dest: int = base + inst.a;
+            if (inst.b == value::VAR_MULTI) {
+                vm.threads[tid].stack.truncate(dest);
+                var[mut] i: int = 0;
+                while (i < va_cnt) {
+                    var vv: value::Value = vm.threads[tid].stack[va_base + i];
+                    vm.threads[tid].stack.push(vv);
+                    i = i + 1;
+                };
+            } else {
+                var[mut] i: int = 0;
+                while (i < inst.b) {
+                    if (i < va_cnt) {
+                        var vv: value::Value = vm.threads[tid].stack[va_base + i];
+                        vm.threads[tid].stack[dest + i] = vv;
+                    } else {
+                        vm.threads[tid].stack[dest + i] = value::Value::Nil;
+                    };
+                    i = i + 1;
+                };
+            };
+        }
+        is(value::Opcode::MarkTbc) {
+            var sidx: int = base + inst.a;
+            var sv: value::Value = vm.threads[tid].stack[sidx];
+            if (value::is_truthy([bor]sv)) {
+                var close_mm: value::Value = get_meta_field([bor]vm, [bor]sv, value::MM_CLOSE);
+                if (value::is_nil([bor]close_mm)) {
+                    var _u: int = vm_raise_error(vm, value::make_err_msg("variable got a non-closable value")) || report;
+                    return 0;
+                };
+                vm.threads[tid].tbc_slots.push({ stack_idx = sidx, frame_depth = top_i });
+            };
+        }
+        is(value::Opcode::Jump) {
+            vm.threads[tid].frames[top_i].pc = pc + 1 + inst.b;
+            if (inst.a > 0) {
+                var close_from: int = base + (inst.a - 1);
+                if (has_tbc_from([bor]vm, tid, close_from)) {
+                    var[mut] cfr: heap::CallFrame = heap::default_frame();
+                    cfr.kind = heap::FRAME_CLOSE_CONT;
+                    cfr.base = close_from;
+                    cfr.cont_a = 0;
+                    cfr.cont_val = value::Value::Nil;
+                    vm.threads[tid].frames.push([mov]cfr);
+                    var cdest: int = .len(vm.threads[tid].stack);
+                    var stepped: int = step_close_tbc(vm, tid, close_from, value::Value::Nil, cdest) || on(cmsg) {
+                        vm.threads[tid].frames.pop();
+                        var _u: int = vm_raise_error(vm, value::make_err_msg(cmsg)) || report;
+                        return 0;
+                    };
+                    if (stepped == 1) { return 0; };
+                    vm.threads[tid].frames.pop();
+                };
+                heap::close_upvalues_from(vm, tid, close_from);
+            };
+        }
+        is(value::Opcode::Closure) {
+            var child_pid: int = vm.protos[pid].protos[inst.b];
+            var ucnt: int = .len(vm.protos[child_pid].upvalues);
+            var[mut] uvs: vec[int] = {};
+            var[mut] ui: int = 0;
+            while (ui < ucnt) {
+                var desc: value::UpValDesc = vm.protos[child_pid].upvalues[ui];
+                if (desc.is_local) {
+                    var uid: int = heap::upvalue_get_open(vm, tid, base + desc.index);
+                    uvs.push(uid);
+                } else {
+                    var outer_uid: int = vm.closures[cid].upvalues[desc.index];
+                    uvs.push(outer_uid);
+                };
+                ui = ui + 1;
+            };
+            var new_cid: int = heap::closure_new(vm, child_pid, [mov]uvs);
+            vm.threads[tid].stack[base + inst.a] = value::Value::Closure(new_cid);
+        }
+        is(value::Opcode::NumForPrep) {
+            var b0: int = base + inst.a;
+            var init_v: value::Value = vm.threads[tid].stack[b0];
+            var lim_v: value::Value = vm.threads[tid].stack[b0 + 1];
+            var step_v: value::Value = vm.threads[tid].stack[b0 + 2];
+            var n_init: opt[value::Value] = coerce_numeric([bor]vm, [bor]init_v);
+            var n_lim: opt[value::Value] = coerce_numeric([bor]vm, [bor]lim_v);
+            var n_step: opt[value::Value] = coerce_numeric([bor]vm, [bor]step_v);
+            var[mut] ok_all: bol = false;
+            var[mut] vi: value::Value = value::Value::Nil;
+            var[mut] vl: value::Value = value::Value::Nil;
+            var[mut] vs: value::Value = value::Value::Nil;
+            when(n_init) {
+                on(a0) {
+                    when(n_lim) {
+                        on(a1) {
+                            when(n_step) {
+                                on(a2) { vi = a0; vl = a1; vs = a2; ok_all = true; }
+                                * {}
+                            };
+                        }
+                        * {}
+                    };
+                }
+                * {}
+            };
+            if (not ok_all) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg("'for' initial/limit/step value must be a number")) || report;
+                return 0;
+            };
+            var[mut] int_mode: bol = false;
+            var[mut] ii: int = 0;
+            var[mut] il: int = 0;
+            var[mut] ist: int = 0;
+            when([bor]vi) {
+                is(value::Value::Int(x0)) {
+                    when([bor]vs) {
+                        is(value::Value::Int(x2)) {
+                            if (x2 == 0) {
+                                var _u: int = vm_raise_error(vm, value::make_err_msg("'for' step is zero")) || report;
+                                return 0;
+                            };
+                            when([bor]vl) {
+                                is(value::Value::Int(x1)) {
+                                    ii = x0; il = x1; ist = x2; int_mode = true;
+                                }
+                                is(value::Value::Float(flim)) {
+                                    if (.is_nan(flim)) {
+                                        vm.threads[tid].frames[top_i].pc = pc + 1 + inst.b + 1;
+                                        return 0;
+                                    };
+                                    if (x2 > 0) {
+                                        if (flim < -9223372036854775808.0) {
+                                            vm.threads[tid].frames[top_i].pc = pc + 1 + inst.b + 1;
+                                            return 0;
+                                        } else if (flim >= 9223372036854775808.0) {
+                                            il = value::INT_MAX;
+                                        } else {
+                                            var flr: flt = .flt_floor_f(flim);
+                                            if (flr == -9223372036854775808.0) { il = value::int_min(); }
+                                            else { il = .flt_to_int(flr); };
+                                        };
+                                    } else {
+                                        if (flim >= 9223372036854775808.0) {
+                                            vm.threads[tid].frames[top_i].pc = pc + 1 + inst.b + 1;
+                                            return 0;
+                                        } else if (flim < -9223372036854775808.0) {
+                                            il = value::int_min();
+                                        } else {
+                                            var cl: flt = .flt_ceil_f(flim);
+                                            if (cl == -9223372036854775808.0) { il = value::int_min(); }
+                                            else if (cl >= 9223372036854775808.0) {
+                                                vm.threads[tid].frames[top_i].pc = pc + 1 + inst.b + 1;
+                                                return 0;
+                                            } else { il = .flt_to_int(cl); };
+                                        };
+                                    };
+                                    ii = x0; ist = x2; int_mode = true;
+                                }
+                                * {}
+                            };
+                        }
+                        * {}
+                    };
+                }
+                * {}
+            };
+            if (int_mode) {
+                if (not num_for_continue_int(ii, il, ist)) {
+                    vm.threads[tid].frames[top_i].pc = pc + 1 + inst.b + 1;
+                    return 0;
+                };
+                vm.threads[tid].stack[b0] = value::Value::Int(ii);
+                vm.threads[tid].stack[b0 + 1] = value::Value::Int(il);
+                vm.threads[tid].stack[b0 + 2] = value::Value::Int(ist);
+                vm.threads[tid].stack[b0 + 3] = value::Value::Int(ii);
+            } else {
+                var fi: flt = coerce_float_or([bor]vm, [bor]vi, 0.0);
+                var fl: flt = coerce_float_or([bor]vm, [bor]vl, 0.0);
+                var fs: flt = coerce_float_or([bor]vm, [bor]vs, 0.0);
+                if (fs == 0.0) {
+                    var _u: int = vm_raise_error(vm, value::make_err_msg("'for' step is zero")) || report;
+                    return 0;
+                };
+                if (not num_for_continue_flt(fi, fl, fs)) {
+                    vm.threads[tid].frames[top_i].pc = pc + 1 + inst.b + 1;
+                    return 0;
+                };
+                vm.threads[tid].stack[b0] = value::Value::Float(fi);
+                vm.threads[tid].stack[b0 + 1] = value::Value::Float(fl);
+                vm.threads[tid].stack[b0 + 2] = value::Value::Float(fs);
+                vm.threads[tid].stack[b0 + 3] = value::Value::Float(fi);
+            };
+        }
+        is(value::Opcode::GenForCall) {
+            var b0: int = base + inst.a;
+            var iter_fn: value::Value = vm.threads[tid].stack[b0];
+            var state_v: value::Value = vm.threads[tid].stack[b0 + 1];
+            var ctrl_v: value::Value = vm.threads[tid].stack[b0 + 2];
+            var nvars: int = inst.b;
+            var gargs: vec[value::Value] = { state_v, ctrl_v };
+            var _p: int = push_call_frame(vm, tid, iter_fn, [bor]gargs, b0 + 4, nvars, false) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+        }
+        is(value::Opcode::Method) {
+            var tbl: value::Value = vm.threads[tid].stack[base + inst.b];
+            var key: value::Value = read_rk([bor]vm, tid, base, pid, inst.c, inst.kc);
+            vm.threads[tid].stack[base + inst.a + 1] = tbl;
+            var mo: MetaOutcome = meta_index([bor]vm, tbl, key) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+            when([bor]mo) {
+                is(MetaOutcome::Done(rv)) { vm.threads[tid].stack[base + inst.a] = rv; }
+                is(MetaOutcome::Call(mc)) {
+                    var _p: int = push_meta_call(vm, tid, CONT_METHOD, base + inst.a, 0, 0, [bor]mc) || on(emsg) {
+                        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                        return 0;
+                    };
+                }
+                * {}
+            };
+        }
+        is(value::Opcode::Concat) {
+            var first_slot: int = base + inst.b;
+            var cnt: int = inst.c;
+            var dest: int = base + inst.a;
+            var[mut] cur_val: value::Value = vm.threads[tid].stack[first_slot + cnt - 1];
+            var[mut] pos: int = first_slot + cnt - 1;
+            while (pos > first_slot) {
+                var lhs: value::Value = vm.threads[tid].stack[pos - 1];
+                var mo: MetaOutcome = meta_concat2(vm, lhs, cur_val) || on(emsg) {
+                    if (emsg == "__LUNA_OOM__") {
+                        report value::make_err_memory(vm.memory_limit);
+                    };
+                    var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                    return 0;
+                };
+                when([bor]mo) {
+                    is(MetaOutcome::Done(cv)) {
+                        cur_val = cv;
+                        pos = pos - 1;
+                    }
+                    is(MetaOutcome::Call(mc)) {
+                        var _p: int = push_meta_call(vm, tid, CONT_CONCAT_LOOP, dest, pos - 1, first_slot, [bor]mc) || on(emsg) {
+                            var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                            return 0;
+                        };
+                        return 0;
+                    }
+                    * {}
+                };
+            };
+            vm.threads[tid].stack[dest] = cur_val;
+        }
+        is(value::Opcode::Len) {
+            var sv: value::Value = vm.threads[tid].stack[base + inst.b];
+            var mo: MetaOutcome = meta_len([bor]vm, sv) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+            when([bor]mo) {
+                is(MetaOutcome::Done(rv)) { vm.threads[tid].stack[base + inst.a] = rv; }
+                is(MetaOutcome::Call(mc)) {
+                    var _p: int = push_meta_call(vm, tid, CONT_STORE_ONE, base + inst.a, 0, 0, [bor]mc) || on(emsg) {
+                        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                        return 0;
+                    };
+                }
+                * {}
+            };
+        }
+        is(value::Opcode::Eq) {
+            var lv: value::Value = read_rk([bor]vm, tid, base, pid, inst.b, inst.kb);
+            var rv: value::Value = read_rk([bor]vm, tid, base, pid, inst.c, inst.kc);
+            var mo: MetaOutcome = meta_eq([bor]vm, lv, rv);
+            when([bor]mo) {
+                is(MetaOutcome::DoneBool(eq_res)) {
+                    if (eq_res == (inst.a != 0)) {
+                        vm.threads[tid].frames[top_i].pc = pc + 2;
+                    };
+                }
+                is(MetaOutcome::Call(mc)) {
+                    var _p: int = push_meta_call(vm, tid, CONT_EQ_SKIP, base, inst.a, 0, [bor]mc) || on(emsg) {
+                        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                        return 0;
+                    };
+                }
+                * {}
+            };
+        }
+        is(value::Opcode::Less) {
+            var lv: value::Value = read_rk([bor]vm, tid, base, pid, inst.b, inst.kb);
+            var rv: value::Value = read_rk([bor]vm, tid, base, pid, inst.c, inst.kc);
+            var mo: MetaOutcome = meta_lt([bor]vm, lv, rv) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+            when([bor]mo) {
+                is(MetaOutcome::DoneBool(lt_res)) {
+                    if (lt_res == (inst.a != 0)) {
+                        vm.threads[tid].frames[top_i].pc = pc + 2;
+                    };
+                }
+                is(MetaOutcome::Call(mc)) {
+                    var _p: int = push_meta_call(vm, tid, CONT_LT_SKIP, base, inst.a, 0, [bor]mc) || on(emsg) {
+                        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                        return 0;
+                    };
+                }
+                * {}
+            };
+        }
+        is(value::Opcode::LessEq) {
+            var lv: value::Value = read_rk([bor]vm, tid, base, pid, inst.b, inst.kb);
+            var rv: value::Value = read_rk([bor]vm, tid, base, pid, inst.c, inst.kc);
+            var lo: LeOutcome = meta_le([bor]vm, lv, rv) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+            when([bor]lo) {
+                is(LeOutcome::Done(le_res)) {
+                    if (le_res == (inst.a != 0)) {
+                        vm.threads[tid].frames[top_i].pc = pc + 2;
+                    };
+                }
+                is(LeOutcome::CallLe(mc)) {
+                    var _p: int = push_meta_call(vm, tid, CONT_LE_SKIP, base, inst.a, 0, [bor]mc) || on(emsg) {
+                        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                        return 0;
+                    };
+                }
+                is(LeOutcome::CallNotLt(mc)) {
+                    var _p: int = push_meta_call(vm, tid, CONT_NOT_LT_SKIP, base, inst.a, 0, [bor]mc) || on(emsg) {
+                        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                        return 0;
+                    };
+                }
+            };
+        }
+        is(value::Opcode::Minus) {
+            var sv: value::Value = vm.threads[tid].stack[base + inst.b];
+            var mo: MetaOutcome = meta_unm([bor]vm, sv) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+            when([bor]mo) {
+                is(MetaOutcome::Done(rv)) { vm.threads[tid].stack[base + inst.a] = rv; }
+                is(MetaOutcome::Call(mc)) {
+                    var _p: int = push_meta_call(vm, tid, CONT_STORE_ONE, base + inst.a, 0, 0, [bor]mc) || on(emsg) {
+                        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                        return 0;
+                    };
+                }
+                * {}
+            };
+        }
+        is(value::Opcode::Bnot) {
+            var sv: value::Value = vm.threads[tid].stack[base + inst.b];
+            var mo: MetaOutcome = meta_bnot([bor]vm, sv) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+            when([bor]mo) {
+                is(MetaOutcome::Done(rv)) { vm.threads[tid].stack[base + inst.a] = rv; }
+                is(MetaOutcome::Call(mc)) {
+                    var _p: int = push_meta_call(vm, tid, CONT_STORE_ONE, base + inst.a, 0, 0, [bor]mc) || on(emsg) {
+                        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                        return 0;
+                    };
+                }
+                * {}
+            };
+        }
+        is(value::Opcode::Add) { return exec_bin_arith(vm, tid, base, pid, inst, value::MM_ADD) || report; }
+        is(value::Opcode::Sub) { return exec_bin_arith(vm, tid, base, pid, inst, value::MM_SUB) || report; }
+        is(value::Opcode::Mul) { return exec_bin_arith(vm, tid, base, pid, inst, value::MM_MUL) || report; }
+        is(value::Opcode::Div) { return exec_bin_arith(vm, tid, base, pid, inst, value::MM_DIV) || report; }
+        is(value::Opcode::Idiv) { return exec_bin_arith(vm, tid, base, pid, inst, value::MM_IDIV) || report; }
+        is(value::Opcode::Mod) { return exec_bin_arith(vm, tid, base, pid, inst, value::MM_MOD) || report; }
+        is(value::Opcode::Pow) { return exec_bin_arith(vm, tid, base, pid, inst, value::MM_POW) || report; }
+        is(value::Opcode::Band) { return exec_bin_bit(vm, tid, base, pid, inst, value::MM_BAND) || report; }
+        is(value::Opcode::Bor) { return exec_bin_bit(vm, tid, base, pid, inst, value::MM_BOR) || report; }
+        is(value::Opcode::Bxor) { return exec_bin_bit(vm, tid, base, pid, inst, value::MM_BXOR) || report; }
+        is(value::Opcode::Shl) { return exec_bin_bit(vm, tid, base, pid, inst, value::MM_SHL) || report; }
+        is(value::Opcode::Shr) { return exec_bin_bit(vm, tid, base, pid, inst, value::MM_SHR) || report; }
+        * {}
+    };
+    return 0;
+};
+
+pro exec_bin_arith(vm[mut, bor]: heap::Vm, tid: int, base: int, pid: int, inst: value::Op, mm: int): int / value::LuaErr = {
+    var lv: value::Value = read_rk([bor]vm, tid, base, pid, inst.b, inst.kb);
+    var rv: value::Value = read_rk([bor]vm, tid, base, pid, inst.c, inst.kc);
+    var mo: MetaOutcome = meta_arith([bor]vm, lv, rv, mm) || on(emsg) {
+        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+        return 0;
+    };
+    when([bor]mo) {
+        is(MetaOutcome::Done(out_v)) { vm.threads[tid].stack[base + inst.a] = out_v; }
+        is(MetaOutcome::Call(mc)) {
+            var _p: int = push_meta_call(vm, tid, CONT_STORE_ONE, base + inst.a, 0, 0, [bor]mc) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+        }
+        * {}
+    };
+    return 0;
+};
+
+pro exec_bin_bit(vm[mut, bor]: heap::Vm, tid: int, base: int, pid: int, inst: value::Op, mm: int): int / value::LuaErr = {
+    var lv: value::Value = read_rk([bor]vm, tid, base, pid, inst.b, inst.kb);
+    var rv: value::Value = read_rk([bor]vm, tid, base, pid, inst.c, inst.kc);
+    var mo: MetaOutcome = meta_bitwise([bor]vm, lv, rv, mm) || on(emsg) {
+        var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+        return 0;
+    };
+    when([bor]mo) {
+        is(MetaOutcome::Done(out_v)) { vm.threads[tid].stack[base + inst.a] = out_v; }
+        is(MetaOutcome::Call(mc)) {
+            var _p: int = push_meta_call(vm, tid, CONT_STORE_ONE, base + inst.a, 0, 0, [bor]mc) || on(emsg) {
+                var _u: int = vm_raise_error(vm, value::make_err_msg(emsg)) || report;
+                return 0;
+            };
+        }
+        * {}
+    };
+    return 0;
+};
+
+// Convenience entry point: execute a callable value with args on the main thread.
+pro[exp] run_callable(vm[mut, bor]: heap::Vm, fn_val: value::Value, args[bor]: vec[value::Value], dispatch: {pro (vm[mut, bor]: heap::Vm, tid: int, native_id: int, base: int, argc: int, ret_dest: int, exp_ret: int): NativeOutcome}): vec[value::Value] / value::LuaErr = {
+    var mtid: int = vm.main_thread;
+    vm.current_thread = mtid;
+    vm.threads[mtid].status = heap::THREAD_RUNNING;
+    vm.threads[mtid].max_call_depth = vm.max_call_depth;
+    vm.threads[mtid].stack.clear();
+    vm.threads[mtid].frames.clear();
+    vm.threads[mtid].open_upvalues.clear();
+    vm.threads[mtid].tbc_slots.clear();
+    vm.threads[mtid].has_err = false;
+    var _p: int = push_call_frame(vm, mtid, fn_val, args, 0, value::VAR_MULTI, false) || on(emsg) {
+        report value::make_err_msg(emsg);
+    };
+    var out: vec[value::Value] = vm_run(vm, dispatch) || report;
+    return out;
+};
+
+// Convenience entry point: execute a closure with args on the main thread.
+pro[exp] run_closure(vm[mut, bor]: heap::Vm, closure_id: int, args[bor]: vec[value::Value], dispatch: {pro (vm[mut, bor]: heap::Vm, tid: int, native_id: int, base: int, argc: int, ret_dest: int, exp_ret: int): NativeOutcome}): vec[value::Value] / value::LuaErr = {
+    var out: vec[value::Value] = run_callable(vm, value::Value::Closure(closure_id), args, dispatch) || report;
+    return out;
+};

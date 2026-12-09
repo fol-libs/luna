@@ -1,0 +1,504 @@
+// Lua 5.4 string.pack, string.unpack, and string.packsize implementation.
+
+con PACK_OPT_INT: int = 1;
+con PACK_OPT_UINT: int = 2;
+con PACK_OPT_FLOAT: int = 3;
+con PACK_OPT_DOUBLE: int = 4;
+con PACK_OPT_CHAR: int = 5;
+con PACK_OPT_ZSTR: int = 6;
+con PACK_OPT_PSTR: int = 7;
+con PACK_OPT_PAD: int = 8;
+con PACK_OPT_ALIGN: int = 9;
+con PACK_OPT_NOP: int = 10;
+
+typ PackOpt: rec = {
+    kind: int,
+    size: int,
+    align: int,
+    next_pos: int,
+};
+
+typ PackHeader: rec = {
+    little_endian: bol,
+    max_align: int,
+};
+
+fun pack_read_num(fmt[bor]: vec[u8], pos_in: int, def_val: int): vec[int] = {
+    var flen: int = .len(fmt);
+    var[mut] p: int = pos_in;
+    if (p >= flen or value::u8_to_int(fmt[p]) < 48 or value::u8_to_int(fmt[p]) > 57) {
+        return { def_val, p };
+    };
+    var[mut] acc: int = 0;
+    while (p < flen and value::u8_to_int(fmt[p]) >= 48 and value::u8_to_int(fmt[p]) <= 57) {
+        acc = acc * 10 + (value::u8_to_int(fmt[p]) - 48);
+        if (acc > 2147483647) { acc = 2147483647; };
+        p = p + 1;
+    };
+    return { acc, p };
+};
+
+fun pack_is_pow2(n: int): bol = {
+    return n > 0 and .bit_and(n, n - 1) == 0;
+};
+
+pro pack_next_opt(hdr[mut, bor]: PackHeader, fmt[bor]: vec[u8], pos_in: int): PackOpt / str = {
+    var flen: int = .len(fmt);
+    var c: int = value::u8_to_int(fmt[pos_in]);
+    var p: int = pos_in + 1;
+    when(c) {
+        case(32) { return { kind = PACK_OPT_NOP, size = 0, align = 1, next_pos = p }; } // ' '
+        case(60) { hdr.little_endian = true; return { kind = PACK_OPT_NOP, size = 0, align = 1, next_pos = p }; } // '<'
+        case(62) { hdr.little_endian = false; return { kind = PACK_OPT_NOP, size = 0, align = 1, next_pos = p }; } // '>'
+        case(61) { hdr.little_endian = true; return { kind = PACK_OPT_NOP, size = 0, align = 1, next_pos = p }; } // '=' (native LE on x86_64/arm64 Linux)
+        case(33) {
+            // '!' [n]
+            var nr: vec[int] = pack_read_num(fmt, p, 8);
+            var al: int = nr[0];
+            if (not pack_is_pow2(al) or al > 16) {
+                report "integral size out of limits";
+            };
+            hdr.max_align = al;
+            return { kind = PACK_OPT_NOP, size = 0, align = 1, next_pos = nr[1] };
+        }
+        case(98) { return { kind = PACK_OPT_INT, size = 1, align = 1, next_pos = p }; } // 'b'
+        case(66) { return { kind = PACK_OPT_UINT, size = 1, align = 1, next_pos = p }; } // 'B'
+        case(104) { return { kind = PACK_OPT_INT, size = 2, align = 2, next_pos = p }; } // 'h'
+        case(72) { return { kind = PACK_OPT_UINT, size = 2, align = 2, next_pos = p }; } // 'H'
+        case(108) { return { kind = PACK_OPT_INT, size = 8, align = 8, next_pos = p }; } // 'l'
+        case(76) { return { kind = PACK_OPT_UINT, size = 8, align = 8, next_pos = p }; } // 'L'
+        case(106) { return { kind = PACK_OPT_INT, size = 8, align = 8, next_pos = p }; } // 'j'
+        case(74) { return { kind = PACK_OPT_UINT, size = 8, align = 8, next_pos = p }; } // 'J'
+        case(84) { return { kind = PACK_OPT_UINT, size = 8, align = 8, next_pos = p }; } // 'T'
+        case(105) {
+            // 'i'[n]
+            var nr: vec[int] = pack_read_num(fmt, p, 4);
+            if (nr[0] < 1 or nr[0] > 16) {
+                report "integral size out of limits";
+            };
+            return { kind = PACK_OPT_INT, size = nr[0], align = nr[0], next_pos = nr[1] };
+        }
+        case(73) {
+            // 'I'[n]
+            var nr: vec[int] = pack_read_num(fmt, p, 4);
+            if (nr[0] < 1 or nr[0] > 16) {
+                report "integral size out of limits";
+            };
+            return { kind = PACK_OPT_UINT, size = nr[0], align = nr[0], next_pos = nr[1] };
+        }
+        case(102) { return { kind = PACK_OPT_FLOAT, size = 4, align = 4, next_pos = p }; } // 'f'
+        case(100) { return { kind = PACK_OPT_DOUBLE, size = 8, align = 8, next_pos = p }; } // 'd'
+        case(110) { return { kind = PACK_OPT_DOUBLE, size = 8, align = 8, next_pos = p }; } // 'n'
+        case(99) {
+            // 'c'n (mandatory size)
+            if (p >= flen or value::u8_to_int(fmt[p]) < 48 or value::u8_to_int(fmt[p]) > 57) {
+                report "missing size for format option 'c'";
+            };
+            var nr: vec[int] = pack_read_num(fmt, p, 0);
+            return { kind = PACK_OPT_CHAR, size = nr[0], align = 1, next_pos = nr[1] };
+        }
+        case(122) { return { kind = PACK_OPT_ZSTR, size = 0, align = 1, next_pos = p }; } // 'z'
+        case(115) {
+            // 's'[n]
+            var nr: vec[int] = pack_read_num(fmt, p, 8);
+            if (nr[0] < 1 or nr[0] > 16) {
+                report "integral size out of limits";
+            };
+            return { kind = PACK_OPT_PSTR, size = nr[0], align = nr[0], next_pos = nr[1] };
+        }
+        case(120) { return { kind = PACK_OPT_PAD, size = 1, align = 1, next_pos = p }; } // 'x'
+        case(88) {
+            // 'X'op: align to option op
+            if (p >= flen) { report "invalid next option for option 'X'"; };
+            var[mut] sub_hdr: PackHeader = { little_endian = hdr.little_endian, max_align = hdr.max_align };
+            var sub: PackOpt = pack_next_opt([mut, bor]sub_hdr, fmt, p) || report;
+            if (sub.kind == PACK_OPT_NOP or sub.kind == PACK_OPT_CHAR or sub.kind == PACK_OPT_ZSTR or sub.kind == PACK_OPT_ALIGN or sub.kind == PACK_OPT_PAD) {
+                report "invalid next option for option 'X'";
+            };
+            return { kind = PACK_OPT_ALIGN, size = 0, align = sub.align, next_pos = sub.next_pos };
+        }
+        * { report "invalid format option '" + std::strn::from_byte(c) + "'"; }
+    };
+};
+
+fun pack_align_pad(total: int, align_in: int, max_align: int): int = {
+    var[mut] al: int = align_in;
+    if (al > max_align) { al = max_align; };
+    if (al <= 1) { return 0; };
+    var rem: int = total % al;
+    if (rem == 0) { return 0; };
+    return al - rem;
+};
+
+// IEEE-754 f64 -> f32 bits conversion.
+fun f64_to_f32_bits(f: flt): int = {
+    var b64: int = .flt_bits(f);
+    var sign: int = .bit_and(.ushr(b64, 63), 1);
+    var exp64: int = .bit_and(.ushr(b64, 52), 2047);
+    var mant64: int = .bit_and(b64, 4503599627370495);
+    if (exp64 == 2047) {
+        if (mant64 != 0) {
+            return .bit_or(.shl(sign, 31), 2143289344); // quiet NaN
+        };
+        return .bit_or(.shl(sign, 31), 2139095040); // +-Inf
+    };
+    var exp32: int = exp64 - 1023 + 127;
+    if (exp32 >= 255) {
+        return .bit_or(.shl(sign, 31), 2139095040); // overflow -> Inf
+    };
+    if (exp32 <= 0) {
+        if (exp32 < -23) { return .shl(sign, 31); };
+        var full_m: int = .bit_or(mant64, 4503599627370496);
+        var shift: int = 29 + (1 - exp32);
+        var m32: int = .ushr(full_m, shift);
+        return .bit_or(.shl(sign, 31), m32);
+    };
+    var m32: int = .ushr(mant64, 29);
+    var round_bit: int = .bit_and(.ushr(mant64, 28), 1);
+    var sticky: int = .bit_and(mant64, 268435455);
+    var[mut] out_m: int = m32;
+    var[mut] out_e: int = exp32;
+    if (round_bit == 1 and (sticky != 0 or .bit_and(m32, 1) == 1)) {
+        out_m = out_m + 1;
+        if (out_m >= 8388608) {
+            out_m = 0;
+            out_e = out_e + 1;
+            if (out_e >= 255) {
+                return .bit_or(.shl(sign, 31), 2139095040);
+            };
+        };
+    };
+    return .bit_or(.bit_or(.shl(sign, 31), .shl(out_e, 23)), out_m);
+};
+
+// IEEE-754 f32 bits -> f64 conversion.
+fun f32_bits_to_f64(b32: int): flt = {
+    var sign: int = .bit_and(.ushr(b32, 31), 1);
+    var exp32: int = .bit_and(.ushr(b32, 23), 255);
+    var mant32: int = .bit_and(b32, 8388607);
+    if (exp32 == 255) {
+        var m64: int = .shl(mant32, 29);
+        var b64: int = .bit_or(.bit_or(.shl(sign, 63), .shl(2047, 52)), m64);
+        return .flt_from_bits(b64);
+    };
+    if (exp32 == 0) {
+        if (mant32 == 0) {
+            return .flt_from_bits(.shl(sign, 63));
+        };
+        var[mut] m: int = mant32;
+        var[mut] e: int = -126;
+        while (.bit_and(m, 8388608) == 0) {
+            m = .shl(m, 1);
+            e = e - 1;
+        };
+        m = .bit_and(m, 8388607);
+        var exp64: int = e + 1023;
+        var b64: int = .bit_or(.bit_or(.shl(sign, 63), .shl(exp64, 52)), .shl(m, 29));
+        return .flt_from_bits(b64);
+    };
+    var exp64: int = exp32 - 127 + 1023;
+    var b64: int = .bit_or(.bit_or(.shl(sign, 63), .shl(exp64, 52)), .shl(mant32, 29));
+    return .flt_from_bits(b64);
+};
+
+pro pack_int_bytes(out[mut, bor]: vec[u8], n: int, size: int, is_signed: bol, little_endian: bol): int / str = {
+    // Bounds check for sizes < 8 bytes.
+    if (size < 8) {
+        var bits: int = size * 8;
+        if (is_signed) {
+            var lo: int = 0 - .shl(1, bits - 1);
+            var hi: int = .shl(1, bits - 1) - 1;
+            if (n < lo or n > hi) { report "integer overflow"; };
+        } else {
+            var lim: int = .shl(1, bits);
+            if (n < 0 or n >= lim) { report "unsigned overflow"; };
+        };
+    };
+    var[mut] fill: int = 0;
+    if (is_signed and n < 0) { fill = 255; };
+    if (little_endian) {
+        var[mut] i: int = 0;
+        while (i < size) {
+            if (i < 8) {
+                out.push(value::to_u8(.bit_and(.ushr(n, i * 8), 255)));
+            } else {
+                out.push(value::to_u8(fill));
+            };
+            i = i + 1;
+        };
+    } else {
+        var[mut] i: int = size - 1;
+        while (i >= 0) {
+            if (i < 8) {
+                out.push(value::to_u8(.bit_and(.ushr(n, i * 8), 255)));
+            } else {
+                out.push(value::to_u8(fill));
+            };
+            i = i - 1;
+        };
+    };
+    return 0;
+};
+
+fun unpack_int_bytes(src[bor]: vec[u8], pos: int, size: int, is_signed: bol, little_endian: bol): int / str = {
+    var[mut] res: int = 0;
+    var low_n: int = .min(size, 8);
+    var[mut] i: int = 0;
+    while (i < low_n) {
+        var bidx: int = pos + i;
+        if (not little_endian) { bidx = pos + size - 1 - i; };
+        var b: int = value::u8_to_int(src[bidx]);
+        res = .bit_or(res, .shl(b, i * 8));
+        i = i + 1;
+    };
+    if (size > 8) {
+        var[mut] sign_fill: int = 0;
+        if (is_signed and res < 0) { sign_fill = 255; };
+        i = 8;
+        while (i < size) {
+            var bidx: int = pos + i;
+            if (not little_endian) { bidx = pos + size - 1 - i; };
+            var b: int = value::u8_to_int(src[bidx]);
+            if (b != sign_fill) {
+                report std::fmt::int_to_str(size) + "-byte integer does not fit into Lua Integer";
+            };
+            i = i + 1;
+        };
+    } else if (is_signed and size < 8) {
+        var msb_idx: int = pos;
+        if (little_endian) { msb_idx = pos + size - 1; };
+        if (.bit_and(value::u8_to_int(src[msb_idx]), 128) != 0) {
+            var mask: int = .bit_not(.shl(1, size * 8) - 1);
+            res = .bit_or(res, mask);
+        };
+    };
+    return res;
+};
+
+// string.packsize(fmt)
+pro str_packsize_impl(v[mut, bor]: heap::Vm, tid: int, base: int, argc: int, ret_dest: int): vm::NativeOutcome = {
+    var fmt: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "packsize") || on(e) { return ret_err(e); };
+    var flen: int = .len(fmt);
+    var[mut] hdr: PackHeader = { little_endian = true, max_align = 1 };
+    var[mut] p: int = 0;
+    var[mut] total: int = 0;
+    while (p < flen) {
+        var opt: PackOpt = pack_next_opt([mut, bor]hdr, [bor]fmt, p) || on(e) { return ret_err(e); };
+        p = opt.next_pos;
+        if (opt.kind == PACK_OPT_ZSTR or opt.kind == PACK_OPT_PSTR) {
+            return ret_err("variable-length format");
+        };
+        if (opt.kind != PACK_OPT_NOP) {
+            var pad: int = pack_align_pad(total, opt.align, hdr.max_align);
+            total = total + pad + opt.size;
+            if (total > value::MAX_STRING_LEN) { return ret_err("format result too large"); };
+        };
+    };
+    return ret_one(v, tid, ret_dest, value::Value::Int(total));
+};
+
+// string.pack(fmt, v1, v2, ...)
+pro str_pack_impl(v[mut, bor]: heap::Vm, tid: int, base: int, argc: int, ret_dest: int): vm::NativeOutcome = {
+    var fmt: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "pack") || on(e) { return ret_err(e); };
+    var flen: int = .len(fmt);
+    var[mut] hdr: PackHeader = { little_endian = true, max_align = 1 };
+    var[mut] out: vec[u8] = {};
+    var[mut] p: int = 0;
+    var[mut] arg_i: int = 1;
+
+    while (p < flen) {
+        var opt: PackOpt = pack_next_opt([mut, bor]hdr, [bor]fmt, p) || on(e) { return ret_err(e); };
+        p = opt.next_pos;
+        if (v.fuel_enabled) {
+            if (v.fuel_remaining <= 0) {
+                return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit));
+            };
+            v.fuel_remaining = v.fuel_remaining - 1;
+        };
+        if (opt.kind != PACK_OPT_NOP) {
+            var pad: int = pack_align_pad(.len(out), opt.align, hdr.max_align);
+            if (v.memory_limit > 0 and (v.mem_bytes - v.mem_base_bytes) + .len(out) + pad > v.memory_limit) {
+                if (v.gc_running) { heap::gc_collect(v); };
+                if ((v.mem_bytes - v.mem_base_bytes) + .len(out) + pad > v.memory_limit) {
+                    return vm::NativeOutcome::Raise(value::make_err_memory(v.memory_limit));
+                };
+            };
+            var[mut] pi: int = 0;
+            while (pi < pad) { out.push(value::to_u8(0)); pi = pi + 1; };
+
+            if (opt.kind == PACK_OPT_PAD) {
+                out.push(value::to_u8(0));
+            } else if (opt.kind == PACK_OPT_ALIGN) {
+                // Alignment padding already pushed.
+            } else if (opt.kind == PACK_OPT_INT or opt.kind == PACK_OPT_UINT) {
+                var iv: int = check_int_arg([bor]v, tid, base, argc, arg_i, "pack") || on(e) { return ret_err(e); };
+                arg_i = arg_i + 1;
+                var _pi: int = pack_int_bytes([mut, bor]out, iv, opt.size, opt.kind == PACK_OPT_INT, hdr.little_endian) || on(e) { return ret_err(e); };
+            } else if (opt.kind == PACK_OPT_FLOAT) {
+                var[mut] fv: flt = check_flt_arg([bor]v, tid, base, argc, arg_i, "pack") || on(e) { return ret_err(e); };
+                arg_i = arg_i + 1;
+                if (v.functional) { fv = value::normalize_nan(fv); };
+                var b32: int = f64_to_f32_bits(fv);
+                var _pf: int = pack_int_bytes([mut, bor]out, b32, 4, false, hdr.little_endian) || on(e) { return ret_err(e); };
+            } else if (opt.kind == PACK_OPT_DOUBLE) {
+                var[mut] fv: flt = check_flt_arg([bor]v, tid, base, argc, arg_i, "pack") || on(e) { return ret_err(e); };
+                arg_i = arg_i + 1;
+                if (v.functional) { fv = value::normalize_nan(fv); };
+                var b64: int = .flt_bits(fv);
+                var _pd: int = pack_int_bytes([mut, bor]out, b64, 8, false, hdr.little_endian) || on(e) { return ret_err(e); };
+            } else if (opt.kind == PACK_OPT_CHAR) {
+                var sb: vec[u8] = check_str_bytes_arg(v, tid, base, argc, arg_i, "pack") || on(e) { return ret_err(e); };
+                arg_i = arg_i + 1;
+                if (.len(sb) > opt.size) { return ret_err("string longer than given size"); };
+                if (opt.size > value::MAX_STRING_LEN - .len(out)) { return ret_err("format result too large"); };
+                if (v.memory_limit > 0 and (v.mem_bytes - v.mem_base_bytes) + .len(out) + opt.size > v.memory_limit) {
+                    if (v.gc_running) { heap::gc_collect(v); };
+                    if ((v.mem_bytes - v.mem_base_bytes) + .len(out) + opt.size > v.memory_limit) {
+                        return vm::NativeOutcome::Raise(value::make_err_memory(v.memory_limit));
+                    };
+                };
+                value::bytes_push_vec([mut, bor]out, [bor]sb);
+                var[mut] zi: int = .len(sb);
+                while (zi < opt.size) { out.push(value::to_u8(0)); zi = zi + 1; };
+            } else if (opt.kind == PACK_OPT_ZSTR) {
+                var sb: vec[u8] = check_str_bytes_arg(v, tid, base, argc, arg_i, "pack") || on(e) { return ret_err(e); };
+                arg_i = arg_i + 1;
+                var[mut] si: int = 0;
+                while (si < .len(sb)) {
+                    if (value::u8_to_int(sb[si]) == 0) { return ret_err("string contains zeros"); };
+                    si = si + 1;
+                };
+                if (.len(sb) + 1 > value::MAX_STRING_LEN - .len(out)) { return ret_err("format result too large"); };
+                if (v.memory_limit > 0 and (v.mem_bytes - v.mem_base_bytes) + .len(out) + .len(sb) + 1 > v.memory_limit) {
+                    if (v.gc_running) { heap::gc_collect(v); };
+                    if ((v.mem_bytes - v.mem_base_bytes) + .len(out) + .len(sb) + 1 > v.memory_limit) {
+                        return vm::NativeOutcome::Raise(value::make_err_memory(v.memory_limit));
+                    };
+                };
+                value::bytes_push_vec([mut, bor]out, [bor]sb);
+                out.push(value::to_u8(0));
+            } else if (opt.kind == PACK_OPT_PSTR) {
+                var sb: vec[u8] = check_str_bytes_arg(v, tid, base, argc, arg_i, "pack") || on(e) { return ret_err(e); };
+                arg_i = arg_i + 1;
+                var slen: int = .len(sb);
+                if (opt.size < 8) {
+                    var lim: int = .shl(1, opt.size * 8);
+                    if (slen >= lim) { return ret_err("string length does not fit in given size"); };
+                };
+                if (opt.size + slen > value::MAX_STRING_LEN - .len(out)) { return ret_err("format result too large"); };
+                if (v.memory_limit > 0 and (v.mem_bytes - v.mem_base_bytes) + .len(out) + opt.size + slen > v.memory_limit) {
+                    if (v.gc_running) { heap::gc_collect(v); };
+                    if ((v.mem_bytes - v.mem_base_bytes) + .len(out) + opt.size + slen > v.memory_limit) {
+                        return vm::NativeOutcome::Raise(value::make_err_memory(v.memory_limit));
+                    };
+                };
+                var _pl: int = pack_int_bytes([mut, bor]out, slen, opt.size, false, hdr.little_endian) || on(e) { return ret_err(e); };
+                value::bytes_push_vec([mut, bor]out, [bor]sb);
+            };
+            if (.len(out) > value::MAX_STRING_LEN) { return ret_err("format result too large"); };
+        };
+    };
+
+    var sid: int = heap::intern_bytes(v, [mov]out);
+    return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+};
+
+// string.unpack(fmt, s [, pos])
+pro str_unpack_impl(v[mut, bor]: heap::Vm, tid: int, base: int, argc: int, ret_dest: int): vm::NativeOutcome = {
+    var fmt: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "unpack") || on(e) { return ret_err(e); };
+    var src: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 1, "unpack") || on(e) { return ret_err(e); };
+    var slen: int = .len(src);
+    var pos_raw: int = opt_int_arg([bor]v, tid, base, argc, 2, 1, "unpack") || on(e) { return ret_err(e); };
+    var[mut] spos: int = 0;
+    if (pos_raw > 0) {
+        spos = pos_raw - 1;
+    } else if (pos_raw < 0) {
+        if (pos_raw < 0 - slen) {
+            spos = 0;
+        } else {
+            spos = slen + pos_raw;
+        };
+    };
+    if (spos > slen) {
+        return ret_err("bad argument #3 to 'unpack' (initial position out of string)");
+    };
+
+    var flen: int = .len(fmt);
+    var[mut] hdr: PackHeader = { little_endian = true, max_align = 1 };
+    var[mut] out: vec[value::Value] = {};
+    var[mut] p: int = 0;
+
+    while (p < flen) {
+        var opt: PackOpt = pack_next_opt([mut, bor]hdr, [bor]fmt, p) || on(e) { return ret_err(e); };
+        p = opt.next_pos;
+        if (v.fuel_enabled) {
+            if (v.fuel_remaining <= 0) {
+                return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit));
+            };
+            v.fuel_remaining = v.fuel_remaining - 1;
+        };
+        if (v.memory_limit > 0 and (v.mem_bytes - v.mem_base_bytes) + (.len(out) + 1) * 24 > v.memory_limit) {
+            if (v.gc_running) { heap::gc_collect(v); };
+            if ((v.mem_bytes - v.mem_base_bytes) + (.len(out) + 1) * 24 > v.memory_limit) {
+                return vm::NativeOutcome::Raise(value::make_err_memory(v.memory_limit));
+            };
+        };
+        if (opt.kind != PACK_OPT_NOP) {
+            var pad: int = pack_align_pad(spos, opt.align, hdr.max_align);
+            if (spos + pad > slen) { return ret_err("data string too short"); };
+            spos = spos + pad;
+
+            if (opt.kind == PACK_OPT_PAD) {
+                if (spos + 1 > slen) { return ret_err("data string too short"); };
+                spos = spos + 1;
+            } else if (opt.kind == PACK_OPT_ALIGN) {
+                // Alignment skipped.
+            } else if (opt.kind == PACK_OPT_INT or opt.kind == PACK_OPT_UINT) {
+                if (spos + opt.size > slen) { return ret_err("data string too short"); };
+                var iv: int = unpack_int_bytes([bor]src, spos, opt.size, opt.kind == PACK_OPT_INT, hdr.little_endian) || on(e) { return ret_err(e); };
+                spos = spos + opt.size;
+                out.push(value::Value::Int(iv));
+            } else if (opt.kind == PACK_OPT_FLOAT) {
+                if (spos + 4 > slen) { return ret_err("data string too short"); };
+                var b32: int = unpack_int_bytes([bor]src, spos, 4, false, hdr.little_endian) || on(e) { return ret_err(e); };
+                spos = spos + 4;
+                var[mut] f32v: flt = f32_bits_to_f64(b32);
+                if (v.functional) { f32v = value::normalize_nan(f32v); };
+                out.push(value::Value::Float(f32v));
+            } else if (opt.kind == PACK_OPT_DOUBLE) {
+                if (spos + 8 > slen) { return ret_err("data string too short"); };
+                var b64: int = unpack_int_bytes([bor]src, spos, 8, false, hdr.little_endian) || on(e) { return ret_err(e); };
+                spos = spos + 8;
+                var[mut] f64v: flt = .flt_from_bits(b64);
+                if (v.functional) { f64v = value::normalize_nan(f64v); };
+                out.push(value::Value::Float(f64v));
+            } else if (opt.kind == PACK_OPT_CHAR) {
+                if (spos + opt.size > slen) { return ret_err("data string too short"); };
+                var sl: vec[u8] = value::bytes_slice([bor]src, spos, spos + opt.size);
+                spos = spos + opt.size;
+                var sid: int = heap::intern_bytes(v, [mov]sl);
+                out.push(value::Value::Str(sid));
+            } else if (opt.kind == PACK_OPT_ZSTR) {
+                var[mut] zend: int = spos;
+                while (zend < slen and value::u8_to_int(src[zend]) != 0) { zend = zend + 1; };
+                if (zend >= slen) { return ret_err("unfinished string for format 'z'"); };
+                var sl: vec[u8] = value::bytes_slice([bor]src, spos, zend);
+                spos = zend + 1;
+                var sid: int = heap::intern_bytes(v, [mov]sl);
+                out.push(value::Value::Str(sid));
+            } else if (opt.kind == PACK_OPT_PSTR) {
+                if (spos + opt.size > slen) { return ret_err("data string too short"); };
+                var plen: int = unpack_int_bytes([bor]src, spos, opt.size, false, hdr.little_endian) || on(e) { return ret_err(e); };
+                spos = spos + opt.size;
+                if (plen < 0 or plen > slen - spos) { return ret_err("data string too short"); };
+                var sl: vec[u8] = value::bytes_slice([bor]src, spos, spos + plen);
+                spos = spos + plen;
+                var sid: int = heap::intern_bytes(v, [mov]sl);
+                out.push(value::Value::Str(sid));
+            };
+        };
+    };
+
+    out.push(value::Value::Int(spos + 1));
+    return ret_vals(v, tid, ret_dest, [bor]out);
+};

@@ -1,0 +1,170 @@
+// Arbitrary byte-sequence utilities for Lua strings, bytecode, and I/O.
+
+fun[exp] to_u8(n: int): u8 = {
+    var masked: int = .bit_and(n, 255);
+    return .narrow(masked) || 0;
+};
+
+fun[exp] u8_to_int(b: u8): int = {
+    return .widen(b);
+};
+
+fun[exp] bytes_from_str(s: str): vec[u8] = {
+    return .str_bytes(s);
+};
+
+fun[exp] bytes_eq(a[bor]: vec[u8], b[bor]: vec[u8]): bol = {
+    var na: int = .len(a);
+    if (na != .len(b)) { return false; };
+    var[mut] i: int = 0;
+    while (i < na) {
+        if (a[i] != b[i]) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fun[exp] bytes_cmp(a[bor]: vec[u8], b[bor]: vec[u8]): int = {
+    var na: int = .len(a);
+    var nb: int = .len(b);
+    var limit: int = .min(na, nb);
+    var[mut] i: int = 0;
+    while (i < limit) {
+        var ba: int = .widen(a[i]);
+        var bb: int = .widen(b[i]);
+        if (ba < bb) { return 0 - 1; };
+        if (ba > bb) { return 1; };
+        i = i + 1;
+    };
+    if (na < nb) { return 0 - 1; };
+    if (na > nb) { return 1; };
+    return 0;
+};
+
+fun[exp] bytes_concat(a[bor]: vec[u8], b[bor]: vec[u8]): vec[u8] = {
+    var na: int = .len(a);
+    var nb: int = .len(b);
+    var[mut] out: vec[u8] = {};
+    out.reserve(na + nb);
+    var[mut] i: int = 0;
+    while (i < na) {
+        out.push(a[i]);
+        i = i + 1;
+    };
+    i = 0;
+    while (i < nb) {
+        out.push(b[i]);
+        i = i + 1;
+    };
+    return out;
+};
+
+fun[exp] bytes_slice(a[bor]: vec[u8], start: int, end_ex: int): vec[u8] = {
+    var n: int = .len(a);
+    var lo: int = .max(0, .min(start, n));
+    var hi: int = .max(lo, .min(end_ex, n));
+    var[mut] out: vec[u8] = {};
+    out.reserve(hi - lo);
+    var[mut] i: int = lo;
+    while (i < hi) {
+        out.push(a[i]);
+        i = i + 1;
+    };
+    return out;
+};
+
+pro[exp] bytes_push_str(dst[mut, bor]: vec[u8], s: str): non = {
+    var raw: vec[u8] = .str_bytes(s);
+    var n: int = .len(raw);
+    var[mut] i: int = 0;
+    while (i < n) {
+        dst.push(raw[i]);
+        i = i + 1;
+    };
+    return;
+};
+
+pro[exp] bytes_push_vec(dst[mut, bor]: vec[u8], src[bor]: vec[u8]): non = {
+    var n: int = .len(src);
+    var[mut] i: int = 0;
+    while (i < n) {
+        dst.push(src[i]);
+        i = i + 1;
+    };
+    return;
+};
+
+fun[exp] bytes_to_str_lossy(b[bor]: vec[u8]): str = {
+    if (.bytes_valid_utf8(b)) {
+        return .str_from_bytes(b);
+    };
+    var n: int = .len(b);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    while (i < n) {
+        var v: int = .widen(b[i]);
+        if (v < 128) {
+            out.push(b[i]);
+        } else {
+            // UTF-8 replacement char U+FFFD = EF BF BD
+            out.push(239);
+            out.push(191);
+            out.push(189);
+        };
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+fun[exp] is_ascii_space(b: int): bol = {
+    return b == 32 or b == 9 or b == 10 or b == 11 or b == 12 or b == 13;
+};
+
+fun[exp] is_ascii_digit(b: int): bol = {
+    return b >= 48 and b <= 57;
+};
+
+fun[exp] is_ascii_alpha(b: int): bol = {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122);
+};
+
+fun[exp] is_ascii_alnum(b: int): bol = {
+    return is_ascii_alpha(b) or is_ascii_digit(b);
+};
+
+fun[exp] hex_digit_val(b: int): int = {
+    if (b >= 48 and b <= 57) { return b - 48; };
+    if (b >= 65 and b <= 70) { return b - 55; };
+    if (b >= 97 and b <= 102) { return b - 87; };
+    return 0 - 1;
+};
+
+fun[exp] base36_digit_val(b: int): int = {
+    if (b >= 48 and b <= 57) { return b - 48; };
+    if (b >= 65 and b <= 90) { return b - 55; };
+    if (b >= 97 and b <= 122) { return b - 87; };
+    return 0 - 1;
+};
+
+fun[exp] int_to_hex(n: int, upper: bol): str = {
+    if (n == 0) { return "0"; };
+    var digits: vec[u8] = .str_bytes("0123456789abcdef");
+    var udigits: vec[u8] = .str_bytes("0123456789ABCDEF");
+    var[mut] rev: vec[u8] = {};
+    var[mut] cur: int = n;
+    var[mut] steps: int = 0;
+    while (cur != 0 and steps < 16) {
+        var d: int = .bit_and(cur, 15);
+        if (upper) { rev.push(udigits[d]); }
+        else { rev.push(digits[d]); };
+        cur = .ushr(cur, 4);
+        steps = steps + 1;
+    };
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = .len(rev) - 1;
+    while (i >= 0) {
+        out.push(rev[i]);
+        i = i - 1;
+    };
+    return .str_from_bytes(out);
+};

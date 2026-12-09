@@ -1,0 +1,702 @@
+// Lua 5.4 io standard library and FILE* userdata methods.
+
+con IO_OPEN: int = 1;
+con IO_CLOSE: int = 2;
+con IO_FLUSH: int = 3;
+con IO_INPUT: int = 4;
+con IO_OUTPUT: int = 5;
+con IO_LINES: int = 6;
+con IO_POPEN: int = 7;
+con IO_READ: int = 8;
+con IO_TMPFILE: int = 9;
+con IO_TYPE: int = 10;
+con IO_WRITE: int = 11;
+
+con FILE_CLOSE: int = 20;
+con FILE_FLUSH: int = 21;
+con FILE_LINES: int = 22;
+con FILE_READ: int = 23;
+con FILE_SEEK: int = 24;
+con FILE_SETVBUF: int = 25;
+con FILE_WRITE: int = 26;
+con FILE_TOSTRING: int = 27;
+con FILE_GC: int = 28;
+con FILE_LINES_ITER: int = 29;
+
+// Special handle tags stored in UserData.handle for standard streams.
+con STD_STDIN: int = -1;
+con STD_STDOUT: int = -2;
+con STD_STDERR: int = -3;
+
+pro[exp] load_io(v[mut, bor]: heap::Vm): non = {
+    // Populate shared FILE* metatable.
+    var fmt: int = v.file_mt;
+    var methods: int = heap::table_new(v, 0, 12);
+    heap::register_native(v, methods, "close", NK_IO, FILE_CLOSE);
+    heap::register_native(v, methods, "flush", NK_IO, FILE_FLUSH);
+    heap::register_native(v, methods, "lines", NK_IO, FILE_LINES);
+    heap::register_native(v, methods, "read", NK_IO, FILE_READ);
+    heap::register_native(v, methods, "seek", NK_IO, FILE_SEEK);
+    heap::register_native(v, methods, "setvbuf", NK_IO, FILE_SETVBUF);
+    heap::register_native(v, methods, "write", NK_IO, FILE_WRITE);
+
+    var name_sid: int = heap::intern_str(v, "FILE*");
+    heap::set_field_str(v, fmt, "__name", value::Value::Str(name_sid));
+    heap::set_field_str(v, fmt, "__index", value::Value::Table(methods));
+    heap::register_native(v, fmt, "__tostring", NK_IO, FILE_TOSTRING);
+    heap::register_native(v, fmt, "__gc", NK_IO, FILE_GC);
+    heap::register_native(v, fmt, "__close", NK_IO, FILE_GC);
+
+    var stdin_ud: int = heap::userdata_new(v, heap::UD_FILE, fmt, STD_STDIN, 0, false, "");
+    var stdout_ud: int = heap::userdata_new(v, heap::UD_FILE, fmt, STD_STDOUT, 0, false, "");
+    var stderr_ud: int = heap::userdata_new(v, heap::UD_FILE, fmt, STD_STDERR, 0, false, "");
+    v.default_input_ud = stdin_ud;
+    v.default_output_ud = stdout_ud;
+    v.gc_roots.push(value::Value::UserData(stdin_ud));
+    v.gc_roots.push(value::Value::UserData(stdout_ud));
+    v.gc_roots.push(value::Value::UserData(stderr_ud));
+
+    var it: int = heap::table_new(v, 0, 16);
+    heap::set_field_str(v, it, "stdin", value::Value::UserData(stdin_ud));
+    heap::set_field_str(v, it, "stdout", value::Value::UserData(stdout_ud));
+    heap::set_field_str(v, it, "stderr", value::Value::UserData(stderr_ud));
+    heap::register_native(v, it, "open", NK_IO, IO_OPEN);
+    heap::register_native(v, it, "close", NK_IO, IO_CLOSE);
+    heap::register_native(v, it, "flush", NK_IO, IO_FLUSH);
+    heap::register_native(v, it, "input", NK_IO, IO_INPUT);
+    heap::register_native(v, it, "output", NK_IO, IO_OUTPUT);
+    heap::register_native(v, it, "lines", NK_IO, IO_LINES);
+    heap::register_native(v, it, "popen", NK_IO, IO_POPEN);
+    heap::register_native(v, it, "read", NK_IO, IO_READ);
+    heap::register_native(v, it, "tmpfile", NK_IO, IO_TMPFILE);
+    heap::register_native(v, it, "type", NK_IO, IO_TYPE);
+    heap::register_native(v, it, "write", NK_IO, IO_WRITE);
+    heap::set_global_str(v, "io", value::Value::Table(it));
+    return;
+};
+
+fun check_file_ud(v[bor]: heap::Vm, tid: int, base: int, argc: int, idx: int, fname: str): int / str = {
+    var av: value::Value = arg_at(v, tid, base, argc, idx);
+    when([bor]av) {
+        is(value::Value::UserData(uid)) {
+            if (v.userdata[uid].kind == heap::UD_FILE or v.userdata[uid].kind == heap::UD_PIPE) {
+                return uid;
+            };
+            report "bad argument #" + std::fmt::int_to_str(idx + 1) + " to '" + fname + "' (FILE* expected)";
+        }
+        * {
+            report "bad argument #" + std::fmt::int_to_str(idx + 1) + " to '" + fname + "' (FILE* expected, got " + value::type_name([bor]av) + ")";
+        }
+    };
+};
+
+// Open a file using Lua mode string ("r", "w", "a", "r+", "w+", "a+", optional trailing "b").
+pro io_open_handle(path: str, mode_in: str): int / str = {
+    var[mut] mode: str = mode_in;
+    if (.len(mode) > 0 and std::strn::byte_at(mode, .len(mode) - 1) == 98) {
+        mode = std::strn::sub(mode, 0, .len(mode) - 1);
+    };
+    var[mut] h: int = -1;
+    if (mode == "r") {
+        h = std::fs::open_read(path);
+    } else if (mode == "w") {
+        h = std::fs::open_write(path);
+    } else if (mode == "a") {
+        h = std::fs::open_append(path);
+    } else if (mode == "r+") {
+        if (not .file_exists(path)) {
+            report path + ": No such file or directory";
+        };
+        h = std::fs::open_update(path);
+    } else if (mode == "w+") {
+        h = std::fs::open_update(path);
+        if (h >= 0) {
+            var _t: int = std::fs::ftruncate(h, 0);
+        };
+    } else if (mode == "a+") {
+        h = std::fs::open_update(path);
+        if (h >= 0) {
+            var _sk: int = std::fs::seek(h, 0, std::fs::FROM_END);
+        };
+    } else {
+        report "invalid mode '" + mode_in + "'";
+    };
+    if (h < 0) {
+        var emsg: str = std::os::error();
+        if (.len(emsg) == 0) { emsg = "cannot open file"; };
+        report path + ": " + emsg;
+    };
+    return h;
+};
+
+// Read a single byte from an OS file handle; returns -1 on EOF.
+pro file_read_byte(handle: int): int = {
+    var b: vec[u8] = std::fs::read_chunk(handle, 1);
+    if (.len(b) == 0) { return -1; };
+    return value::u8_to_int(b[0]);
+};
+
+// Read a Lua number token from an open file handle.
+pro file_read_number(handle: int): value::Value = {
+    var[mut] ch: int = file_read_byte(handle);
+    while (ch == 32 or ch == 9 or ch == 10 or ch == 11 or ch == 12 or ch == 13) {
+        ch = file_read_byte(handle);
+    };
+    if (ch < 0) { return value::Value::Nil; };
+    var[mut] buf: vec[u8] = {};
+    var[mut] has_dot: bol = false;
+    var[mut] is_hex: bol = false;
+    var[mut] has_exp: bol = false;
+    var[mut] exp_sign_ok: bol = false;
+    if (ch == 43 or ch == 45) {
+        buf.push(value::to_u8(ch));
+        ch = file_read_byte(handle);
+    };
+    if (ch == 48) {
+        buf.push(value::to_u8(ch));
+        ch = file_read_byte(handle);
+        if (ch == 120 or ch == 88) {
+            is_hex = true;
+            buf.push(value::to_u8(ch));
+            ch = file_read_byte(handle);
+        };
+    };
+    while (ch >= 0 and .len(buf) < 200) {
+        var is_d: bol = (ch >= 48 and ch <= 57) or (is_hex and ((ch >= 65 and ch <= 70) or (ch >= 97 and ch <= 102)));
+        if (is_d) {
+            buf.push(value::to_u8(ch));
+            exp_sign_ok = false;
+            ch = file_read_byte(handle);
+        } else if (ch == 46 and not has_dot and not has_exp) {
+            has_dot = true;
+            buf.push(value::to_u8(ch));
+            ch = file_read_byte(handle);
+        } else if (not has_exp and ((not is_hex and (ch == 101 or ch == 69)) or (is_hex and (ch == 112 or ch == 80)))) {
+            has_exp = true;
+            exp_sign_ok = true;
+            buf.push(value::to_u8(ch));
+            ch = file_read_byte(handle);
+        } else if (exp_sign_ok and (ch == 43 or ch == 45)) {
+            exp_sign_ok = false;
+            buf.push(value::to_u8(ch));
+            ch = file_read_byte(handle);
+        } else {
+            // Put back the non-matching byte via seek(-1, FROM_HERE).
+            var _bk: int = std::fs::seek(handle, -1, std::fs::FROM_HERE);
+            break;
+        };
+    };
+    var parsed: opt[value::Value] = value::parse_lua_number([bor]buf);
+    when(parsed) {
+        on(nv) { return nv; }
+        * { return value::Value::Nil; }
+    };
+};
+
+// Perform a single read specifier on file userdata `uid`.
+pro file_read_one(v[mut, bor]: heap::Vm, uid: int, fmt: value::Value): value::Value / str = {
+    if (v.userdata[uid].aux_bol) { report "attempt to use a closed file"; };
+    var handle: int = v.userdata[uid].handle;
+    if (handle == STD_STDOUT or handle == STD_STDERR) {
+        report "cannot read from output stream";
+    };
+
+    // Numeric byte count.
+    var count_opt: opt[int] = vm::coerce_int_loose([bor]v, [bor]fmt);
+    when(count_opt) {
+        on(cnt) {
+            if (cnt < 0) { report "not enough memory"; };
+            if (handle == STD_STDIN) {
+                if (cnt == 0) {
+                    var sid0: int = heap::intern_str(v, "");
+                    return value::Value::Str(sid0);
+                };
+                var line: str = .read_line();
+                if (.len(line) == 0) { return value::Value::Nil; };
+                var sb: vec[u8] = .str_bytes(line);
+                var sblen: int = .len(sb);
+                var sl: vec[u8] = value::bytes_slice([bor]sb, 0, .min(cnt, sblen));
+                var sid: int = heap::intern_bytes(v, [mov]sl);
+                return value::Value::Str(sid);
+            };
+            if (cnt == 0) {
+                var peek: vec[u8] = std::fs::read_chunk(handle, 1);
+                if (.len(peek) == 0) { return value::Value::Nil; };
+                var _bk: int = std::fs::seek(handle, -1, std::fs::FROM_HERE);
+                var sid0: int = heap::intern_str(v, "");
+                return value::Value::Str(sid0);
+            };
+            var[mut] buf: vec[u8] = {};
+            var[mut] rem: int = cnt;
+            while (rem > 0) {
+                var chunk: vec[u8] = std::fs::read_chunk(handle, .min(rem, 65536));
+                if (.len(chunk) == 0) { break; };
+                value::bytes_push_vec([mut, bor]buf, [bor]chunk);
+                rem = rem - .len(chunk);
+            };
+            if (.len(buf) == 0) { return value::Value::Nil; };
+            var sid: int = heap::intern_bytes(v, [mov]buf);
+            return value::Value::Str(sid);
+        }
+        * {}
+    };
+
+    var[mut] fstr: str = "l";
+    when([bor]fmt) {
+        is(value::Value::Str(fsid)) { fstr = value::bytes_to_str_lossy([bor]v.strings[fsid].bytes); }
+        * { report "invalid format"; }
+    };
+    // Strip optional leading '*'.
+    if (.len(fstr) > 0 and std::strn::byte_at(fstr, 0) == 42) {
+        fstr = std::strn::sub(fstr, 1, .len(fstr) - 1);
+    };
+    if (.len(fstr) == 0) { report "invalid format"; };
+    var f0: int = std::strn::byte_at(fstr, 0);
+
+    if (f0 == 97) {
+        // "a" / "*a" read all remaining bytes
+        if (handle == STD_STDIN) {
+            var all_s: str = .read_all();
+            var sid: int = heap::intern_str(v, all_s);
+            return value::Value::Str(sid);
+        };
+        var[mut] buf: vec[u8] = {};
+        while (true) {
+            var chunk: vec[u8] = std::fs::read_chunk(handle, 65536);
+            if (.len(chunk) == 0) { break; };
+            value::bytes_push_vec([mut, bor]buf, [bor]chunk);
+            if (.len(buf) > value::MAX_STRING_LEN) { report "read result too large"; };
+        };
+        var sid: int = heap::intern_bytes(v, [mov]buf);
+        return value::Value::Str(sid);
+    } else if (f0 == 108 or f0 == 76) {
+        // "l" (strip newline) or "L" (keep newline)
+        var keep_nl: bol = f0 == 76;
+        if (handle == STD_STDIN) {
+            var line: str = .read_line();
+            if (.len(line) == 0) { return value::Value::Nil; };
+            if (keep_nl) { line = line + "\n"; };
+            var sid: int = heap::intern_str(v, line);
+            return value::Value::Str(sid);
+        };
+        var[mut] buf: vec[u8] = {};
+        var[mut] got_any: bol = false;
+        while (true) {
+            var b: int = file_read_byte(handle);
+            if (b < 0) { break; };
+            got_any = true;
+            if (b == 10) {
+                if (keep_nl) { buf.push(value::to_u8(10)); };
+                break;
+            };
+            buf.push(value::to_u8(b));
+        };
+        if (not got_any) { return value::Value::Nil; };
+        var sid: int = heap::intern_bytes(v, [mov]buf);
+        return value::Value::Str(sid);
+    } else if (f0 == 110) {
+        // "n" / "*n" read number
+        if (handle == STD_STDIN) {
+            var line: str = .read_line();
+            var lb: vec[u8] = .str_bytes(line);
+            var parsed: opt[value::Value] = value::parse_lua_number([bor]lb);
+            when(parsed) { on(nv) { return nv; } * { return value::Value::Nil; } };
+        };
+        return file_read_number(handle);
+    };
+    report "invalid format";
+};
+
+pro file_write_args(v[mut, bor]: heap::Vm, tid: int, uid: int, base: int, start_i: int, argc: int, ret_dest: int): vm::NativeOutcome = {
+    if (v.userdata[uid].aux_bol) { return ret_err("attempt to use a closed file"); };
+    var handle: int = v.userdata[uid].handle;
+    if (handle == STD_STDIN) {
+        var esid: int = heap::intern_str(v, "cannot write to stdin");
+        return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+    };
+    var[mut] i: int = start_i;
+    while (i < argc) {
+        var b: vec[u8] = check_str_bytes_arg(v, tid, base, argc, i, "write") || on(e) { return ret_err(e); };
+        if (handle == STD_STDOUT) {
+            vm::emit_stdout(v, value::bytes_to_str_lossy([bor]b));
+        } else if (handle == STD_STDERR) {
+            vm::emit_stderr(v, value::bytes_to_str_lossy([bor]b));
+        } else {
+            var written: int = std::fs::write_chunk(handle, [mov]b);
+            if (written < 0) {
+                var emsg: str = std::os::error();
+                var esid: int = heap::intern_str(v, emsg);
+                return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+            };
+        };
+        i = i + 1;
+    };
+    return ret_one(v, tid, ret_dest, value::Value::UserData(uid));
+};
+
+pro file_close_ud(v[mut, bor]: heap::Vm, tid: int, uid: int, ret_dest: int, is_gc: bol): vm::NativeOutcome = {
+    if (v.userdata[uid].aux_bol) {
+        if (is_gc) { return ret_none(); };
+        return ret_err("attempt to use a closed file");
+    };
+    var handle: int = v.userdata[uid].handle;
+    if (handle == STD_STDIN or handle == STD_STDOUT or handle == STD_STDERR) {
+        if (is_gc) { return ret_none(); };
+        var esid: int = heap::intern_str(v, "cannot close standard file");
+        return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+    };
+    v.userdata[uid].aux_bol = true;
+    var kind: int = v.userdata[uid].kind;
+    var _cl: int = std::fs::close(handle);
+    if (.len(v.userdata[uid].aux_str) > 0) {
+        var tmp_p: str = v.userdata[uid].aux_str;
+        var _rm: int = .remove_file(tmp_p);
+        v.userdata[uid].aux_str = "";
+    };
+    if (kind == heap::UD_PIPE) {
+        var ch: int = v.userdata[uid].aux_int;
+        var st: int = std::os::await_child(ch);
+        if (is_gc) { return ret_none(); };
+        var ex_sid: int = heap::intern_str(v, "exit");
+        var ok_v: value::Value = value::Value::Bool(true);
+        if (st != 0) { ok_v = value::Value::Nil; };
+        var rvals: vec[value::Value] = { ok_v, value::Value::Str(ex_sid), value::Value::Int(st) };
+        return ret_vals(v, tid, ret_dest, [bor]rvals);
+    };
+    if (is_gc) { return ret_none(); };
+    return ret_one(v, tid, ret_dest, value::Value::Bool(true));
+};
+
+pro file_make_lines_iter(v[mut, bor]: heap::Vm, tid: int, uid: int, close_on_eof: bol, base: int, start_fmt: int, argc: int, ret_dest: int): vm::NativeOutcome = {
+    var nid: int = heap::native_new(v, NK_IO, FILE_LINES_ITER, "lines", {});
+    var[mut] uvs: vec[value::Value] = {
+        value::Value::UserData(uid),
+        value::Value::Bool(close_on_eof),
+    };
+    if (start_fmt >= argc) {
+        var lsid: int = heap::intern_str(v, "l");
+        uvs.push(value::Value::Str(lsid));
+    } else {
+        var[mut] i: int = start_fmt;
+        while (i < argc) {
+            uvs.push(v.threads[tid].stack[base + i]);
+            i = i + 1;
+        };
+    };
+    v.callbacks[nid].upvalues = [mov]uvs;
+    if (close_on_eof) {
+        // Lua 5.4 io.lines returns (iter, nil, nil, file_to_close) for `<close>` support.
+        var rvals: vec[value::Value] = {
+            value::Value::Native(nid),
+            value::Value::Nil,
+            value::Value::Nil,
+            value::Value::UserData(uid),
+        };
+        return ret_vals(v, tid, ret_dest, [bor]rvals);
+    };
+    return ret_one(v, tid, ret_dest, value::Value::Native(nid));
+};
+
+pro call_io(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    native_id: int,
+    tag: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): vm::NativeOutcome = {
+    when(tag) {
+        case(IO_OPEN) {
+            var path: str = check_str_arg(v, tid, base, argc, 0, "open") || on(e) { return ret_err(e); };
+            var[mut] mode: str = "r";
+            if (argc >= 2 and not value::is_nil([bor]v.threads[tid].stack[base + 1])) {
+                mode = check_str_arg(v, tid, base, argc, 1, "open") || on(e) { return ret_err(e); };
+            };
+            var[mut] mchk: str = mode;
+            if (.len(mchk) > 0 and std::strn::byte_at(mchk, .len(mchk) - 1) == 98) {
+                mchk = std::strn::sub(mchk, 0, .len(mchk) - 1);
+            };
+            if (mchk != "r" and mchk != "w" and mchk != "a" and mchk != "r+" and mchk != "w+" and mchk != "a+") {
+                return ret_err("bad argument #2 to 'open' (invalid mode)");
+            };
+            var h: int = io_open_handle(path, mode) || on(emsg) {
+                var esid: int = heap::intern_str(v, emsg);
+                return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+            };
+            var fmt: int = v.file_mt;
+            var uid: int = heap::userdata_new(v, heap::UD_FILE, fmt, h, 0, false, "");
+            return ret_one(v, tid, ret_dest, value::Value::UserData(uid));
+        }
+        case(IO_CLOSE) {
+            var[mut] uid: int = v.default_output_ud;
+            if (argc >= 1 and not value::is_nil([bor]v.threads[tid].stack[base])) {
+                uid = check_file_ud([bor]v, tid, base, argc, 0, "close") || on(e) { return ret_err(e); };
+            };
+            return file_close_ud(v, tid, uid, ret_dest, false);
+        }
+        case(IO_FLUSH) {
+            var uid: int = v.default_output_ud;
+            if (v.userdata[uid].aux_bol) { return ret_err("attempt to use a closed file"); };
+            var h: int = v.userdata[uid].handle;
+            if (h >= 0) { var _fl: int = std::fs::flush(h); };
+            return ret_one(v, tid, ret_dest, value::Value::Bool(true));
+        }
+        case(IO_INPUT) {
+            if (argc >= 1 and not value::is_nil([bor]v.threads[tid].stack[base])) {
+                var av: value::Value = v.threads[tid].stack[base];
+                when([bor]av) {
+                    is(value::Value::UserData(uid)) {
+                        if (v.userdata[uid].kind != heap::UD_FILE and v.userdata[uid].kind != heap::UD_PIPE) {
+                            return ret_err("bad argument #1 to 'input' (FILE* expected)");
+                        };
+                        v.default_input_ud = uid;
+                    }
+                    * {
+                        var path: str = check_str_arg(v, tid, base, argc, 0, "input") || on(e) { return ret_err(e); };
+                        var h: int = io_open_handle(path, "r") || on(e) { return ret_err(e); };
+                        var fmt: int = v.file_mt;
+                        var uid: int = heap::userdata_new(v, heap::UD_FILE, fmt, h, 0, false, "");
+                        v.default_input_ud = uid;
+                    }
+                };
+            };
+            var cur_in: int = v.default_input_ud;
+            return ret_one(v, tid, ret_dest, value::Value::UserData(cur_in));
+        }
+        case(IO_OUTPUT) {
+            if (argc >= 1 and not value::is_nil([bor]v.threads[tid].stack[base])) {
+                var av: value::Value = v.threads[tid].stack[base];
+                when([bor]av) {
+                    is(value::Value::UserData(uid)) {
+                        if (v.userdata[uid].kind != heap::UD_FILE and v.userdata[uid].kind != heap::UD_PIPE) {
+                            return ret_err("bad argument #1 to 'output' (FILE* expected)");
+                        };
+                        v.default_output_ud = uid;
+                    }
+                    * {
+                        var path: str = check_str_arg(v, tid, base, argc, 0, "output") || on(e) { return ret_err(e); };
+                        var h: int = io_open_handle(path, "w") || on(e) { return ret_err(e); };
+                        var fmt: int = v.file_mt;
+                        var uid: int = heap::userdata_new(v, heap::UD_FILE, fmt, h, 0, false, "");
+                        v.default_output_ud = uid;
+                    }
+                };
+            };
+            var cur_out: int = v.default_output_ud;
+            return ret_one(v, tid, ret_dest, value::Value::UserData(cur_out));
+        }
+        case(IO_LINES) {
+            if (argc == 0 or value::is_nil([bor]v.threads[tid].stack[base])) {
+                var def_in: int = v.default_input_ud;
+                return file_make_lines_iter(v, tid, def_in, false, base, 1, argc, ret_dest);
+            };
+            var path: str = check_str_arg(v, tid, base, argc, 0, "lines") || on(e) { return ret_err(e); };
+            var h: int = io_open_handle(path, "r") || on(e) { return ret_err(e); };
+            var fmt: int = v.file_mt;
+            var uid: int = heap::userdata_new(v, heap::UD_FILE, fmt, h, 0, false, "");
+            return file_make_lines_iter(v, tid, uid, true, base, 1, argc, ret_dest);
+        }
+        case(IO_POPEN) {
+            var prog: str = check_str_arg(v, tid, base, argc, 0, "popen") || on(e) { return ret_err(e); };
+            var[mut] mode: str = "r";
+            if (argc >= 2 and not value::is_nil([bor]v.threads[tid].stack[base + 1])) {
+                mode = check_str_arg(v, tid, base, argc, 1, "popen") || on(e) { return ret_err(e); };
+            };
+            if (mode != "r" and mode != "w") {
+                return ret_err("bad argument #2 to 'popen' (invalid mode)");
+            };
+            var p: vec[int] = std::fs::pipe();
+            if (.len(p) < 2) {
+                var esid: int = heap::intern_str(v, "failed to create pipe");
+                return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+            };
+            var r_fd: int = p[0];
+            var w_fd: int = p[1];
+            var[mut] streams: vec[int] = { 0, w_fd, 0 };
+            var[mut] keep_fd: int = r_fd;
+            var[mut] close_fd: int = w_fd;
+            if (mode == "w") {
+                streams = { r_fd, 0, 0 };
+                keep_fd = w_fd;
+                close_fd = r_fd;
+            };
+            var args: vec[str] = { "-c", prog };
+            var ch: int = std::os::spawn_io("/bin/sh", [mov]args, [mov]streams);
+            var _cf: int = std::fs::close(close_fd);
+            if (ch < 0) {
+                var _kf: int = std::fs::close(keep_fd);
+                var esid: int = heap::intern_str(v, std::os::error());
+                return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+            };
+            var fmt: int = v.file_mt;
+            var uid: int = heap::userdata_new(v, heap::UD_PIPE, fmt, keep_fd, ch, false, "");
+            return ret_one(v, tid, ret_dest, value::Value::UserData(uid));
+        }
+        case(IO_READ) {
+            var uid: int = v.default_input_ud;
+            if (argc == 0) {
+                var lsid: int = heap::intern_str(v, "l");
+                var rv: value::Value = file_read_one(v, uid, value::Value::Str(lsid)) || on(e) { return ret_err(e); };
+                return ret_one(v, tid, ret_dest, rv);
+            };
+            var[mut] out: vec[value::Value] = {};
+            var[mut] i: int = 0;
+            while (i < argc) {
+                var farg: value::Value = v.threads[tid].stack[base + i];
+                var rv: value::Value = file_read_one(v, uid, farg) || on(e) { return ret_err(e); };
+                out.push(rv);
+                if (value::is_nil([bor]rv)) { break; };
+                i = i + 1;
+            };
+            return ret_vals(v, tid, ret_dest, [bor]out);
+        }
+        case(IO_TMPFILE) {
+            var tp: str = std::fs::temp_path("luna-tmp-");
+            if (.len(tp) == 0) {
+                var esid: int = heap::intern_str(v, std::os::error());
+                return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+            };
+            var h: int = std::fs::open_update(tp);
+            if (h < 0) {
+                var _rm: int = .remove_file(tp);
+                var esid: int = heap::intern_str(v, std::os::error());
+                return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+            };
+            var fmt: int = v.file_mt;
+            var uid: int = heap::userdata_new(v, heap::UD_FILE, fmt, h, 0, false, tp);
+            return ret_one(v, tid, ret_dest, value::Value::UserData(uid));
+        }
+        case(IO_TYPE) {
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            when([bor]av) {
+                is(value::Value::UserData(uid)) {
+                    if (v.userdata[uid].kind == heap::UD_FILE or v.userdata[uid].kind == heap::UD_PIPE) {
+                        var s: str = "file";
+                        if (v.userdata[uid].aux_bol) { s = "closed file"; };
+                        var sid: int = heap::intern_str(v, s);
+                        return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+                    };
+                    return ret_one(v, tid, ret_dest, value::Value::Nil);
+                }
+                * { return ret_one(v, tid, ret_dest, value::Value::Nil); }
+            };
+        }
+        case(IO_WRITE) {
+            var uid: int = v.default_output_ud;
+            return file_write_args(v, tid, uid, base, 0, argc, ret_dest);
+        }
+        case(FILE_CLOSE) {
+            var uid: int = check_file_ud([bor]v, tid, base, argc, 0, "close") || on(e) { return ret_err(e); };
+            return file_close_ud(v, tid, uid, ret_dest, false);
+        }
+        case(FILE_GC) {
+            var uid: int = check_file_ud([bor]v, tid, base, argc, 0, "__gc") || on(e) { return ret_err(e); };
+            return file_close_ud(v, tid, uid, ret_dest, true);
+        }
+        case(FILE_FLUSH) {
+            var uid: int = check_file_ud([bor]v, tid, base, argc, 0, "flush") || on(e) { return ret_err(e); };
+            if (v.userdata[uid].aux_bol) { return ret_err("attempt to use a closed file"); };
+            var h: int = v.userdata[uid].handle;
+            if (h >= 0) { var _fl: int = std::fs::flush(h); };
+            return ret_one(v, tid, ret_dest, value::Value::Bool(true));
+        }
+        case(FILE_LINES) {
+            var uid: int = check_file_ud([bor]v, tid, base, argc, 0, "lines") || on(e) { return ret_err(e); };
+            if (v.userdata[uid].aux_bol) { return ret_err("attempt to use a closed file"); };
+            return file_make_lines_iter(v, tid, uid, false, base, 1, argc, ret_dest);
+        }
+        case(FILE_LINES_ITER) {
+            var[mut] uid: int = -1;
+            when([bor]v.callbacks[native_id].upvalues[0]) { is(value::Value::UserData(u)) { uid = u; } * {} };
+            var[mut] close_on_eof: bol = false;
+            when([bor]v.callbacks[native_id].upvalues[1]) { is(value::Value::Bool(b)) { close_on_eof = b; } * {} };
+            if (uid < 0 or v.userdata[uid].aux_bol) { return ret_err("file is already closed"); };
+            var nfmts: int = .len(v.callbacks[native_id].upvalues) - 2;
+            var[mut] out: vec[value::Value] = {};
+            var[mut] i: int = 0;
+            while (i < nfmts) {
+                var farg: value::Value = v.callbacks[native_id].upvalues[2 + i];
+                var rv: value::Value = file_read_one(v, uid, farg) || on(e) { return ret_err(e); };
+                out.push(rv);
+                if (value::is_nil([bor]rv)) { break; };
+                i = i + 1;
+            };
+            if (.len(out) > 0 and value::is_nil([bor]out[0]) and close_on_eof) {
+                var _cl: vm::NativeOutcome = file_close_ud(v, tid, uid, ret_dest, true);
+            };
+            return ret_vals(v, tid, ret_dest, [bor]out);
+        }
+        case(FILE_READ) {
+            var uid: int = check_file_ud([bor]v, tid, base, argc, 0, "read") || on(e) { return ret_err(e); };
+            if (argc <= 1) {
+                var lsid: int = heap::intern_str(v, "l");
+                var rv: value::Value = file_read_one(v, uid, value::Value::Str(lsid)) || on(e) { return ret_err(e); };
+                return ret_one(v, tid, ret_dest, rv);
+            };
+            var[mut] out: vec[value::Value] = {};
+            var[mut] i: int = 1;
+            while (i < argc) {
+                var farg: value::Value = v.threads[tid].stack[base + i];
+                var rv: value::Value = file_read_one(v, uid, farg) || on(e) { return ret_err(e); };
+                out.push(rv);
+                if (value::is_nil([bor]rv)) { break; };
+                i = i + 1;
+            };
+            return ret_vals(v, tid, ret_dest, [bor]out);
+        }
+        case(FILE_SEEK) {
+            var uid: int = check_file_ud([bor]v, tid, base, argc, 0, "seek") || on(e) { return ret_err(e); };
+            if (v.userdata[uid].aux_bol) { return ret_err("attempt to use a closed file"); };
+            var h: int = v.userdata[uid].handle;
+            var[mut] whence_s: str = "cur";
+            if (argc >= 2 and not value::is_nil([bor]v.threads[tid].stack[base + 1])) {
+                whence_s = check_str_arg(v, tid, base, argc, 1, "seek") || on(e) { return ret_err(e); };
+            };
+            var offset: int = opt_int_arg([bor]v, tid, base, argc, 2, 0, "seek") || on(e) { return ret_err(e); };
+            var[mut] w: int = std::fs::FROM_HERE;
+            if (whence_s == "set") { w = std::fs::FROM_START; }
+            else if (whence_s == "cur") { w = std::fs::FROM_HERE; }
+            else if (whence_s == "end") { w = std::fs::FROM_END; }
+            else { return ret_err("bad argument #2 to 'seek' (invalid option '" + whence_s + "')"); };
+            if (h < 0) {
+                var esid: int = heap::intern_str(v, "illegal seek");
+                return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+            };
+            if (whence_s == "set" and offset < 0) {
+                var esid: int = heap::intern_str(v, "Invalid argument");
+                return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+            };
+            var pos: int = std::fs::seek(h, offset, w);
+            if (pos < 0) {
+                var esid: int = heap::intern_str(v, std::os::error());
+                return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+            };
+            return ret_one(v, tid, ret_dest, value::Value::Int(pos));
+        }
+        case(FILE_SETVBUF) {
+            var uid: int = check_file_ud([bor]v, tid, base, argc, 0, "setvbuf") || on(e) { return ret_err(e); };
+            if (v.userdata[uid].aux_bol) { return ret_err("attempt to use a closed file"); };
+            var mode: str = check_str_arg(v, tid, base, argc, 1, "setvbuf") || on(e) { return ret_err(e); };
+            if (mode != "no" and mode != "full" and mode != "line") {
+                return ret_err("bad argument #2 to 'setvbuf' (invalid option '" + mode + "')");
+            };
+            return ret_one(v, tid, ret_dest, value::Value::Bool(true));
+        }
+        case(FILE_WRITE) {
+            var uid: int = check_file_ud([bor]v, tid, base, argc, 0, "write") || on(e) { return ret_err(e); };
+            return file_write_args(v, tid, uid, base, 1, argc, ret_dest);
+        }
+        case(FILE_TOSTRING) {
+            var uid: int = check_file_ud([bor]v, tid, base, argc, 0, "__tostring") || on(e) { return ret_err(e); };
+            var[mut] out_s: str = "file (0x" + value::int_to_hex(uid + 20480, false) + ")";
+            if (v.userdata[uid].aux_bol) {
+                out_s = "file (closed)";
+            };
+            var sid: int = heap::intern_str(v, out_s);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        * { return ret_err("unknown io function"); }
+    };
+};

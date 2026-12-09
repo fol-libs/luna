@@ -1,0 +1,376 @@
+// VM call setup, stack/frame utilities, tracebacks, warnings, and TBC/upvalue closing helpers.
+
+// Continuation op tags for FRAME_META_CONT.
+con[exp] CONT_STORE_ONE: int = 0;
+con[exp] CONT_DISCARD: int = 1;
+con[exp] CONT_EQ_SKIP: int = 2;
+con[exp] CONT_LT_SKIP: int = 3;
+con[exp] CONT_LE_SKIP: int = 4;
+con[exp] CONT_NOT_LT_SKIP: int = 5;
+con[exp] CONT_METHOD: int = 6;
+con[exp] CONT_CONCAT_LOOP: int = 7;
+con[exp] CONT_TOSTRING: int = 8;
+con[exp] CONT_PAIRS: int = 9;
+con[exp] CONT_XPCALL_MSGH: int = 10;
+con[exp] CONT_FINALIZER: int = 11;
+con[exp] CONT_TABLE_CONCAT: int = 12;
+con[exp] CONT_IPAIRS_CHECK: int = 13;
+
+// Native outcome returned by NativeDispatch callbacks.
+typ[exp] NativeOutcome: ent = {
+    con Returned: int;
+    con PushedFrame;
+    con Yielded: int;
+    con SwitchedThread: int;
+    con Raise: value::LuaErr;
+    con Exit: int;
+};
+
+pro[exp] emit_stdout(vm[mut, bor]: heap::Vm, text: str): non = {
+    if (vm.capture_output) {
+        vm.stdout_buf = vm.stdout_buf + text;
+    } else {
+        std::io::write(text);
+    };
+    return;
+};
+
+pro[exp] emit_stderr(vm[mut, bor]: heap::Vm, text: str): non = {
+    if (vm.capture_output) {
+        vm.stderr_buf = vm.stderr_buf + text;
+    } else {
+        std::io::write_err(text);
+    };
+    return;
+};
+
+pro[exp] emit_warning(vm[mut, bor]: heap::Vm, msg: str): non = {
+    if (vm.warnings_on) {
+        emit_stderr(vm, "Lua warning: " + msg + "\n");
+    };
+    return;
+};
+
+// Format short_src (up to 60 chars, matching Lua 5.4 luaO_chunkid).
+fun[exp] format_short_src(source: str): str = {
+    var n: int = .len(source);
+    if (n == 0) { return "[string \"\"]"; };
+    var b0: int = std::strn::byte_at(source, 0);
+    if (b0 == 61) {
+        return std::strn::sub(source, 1, .min(n - 1, 59));
+    };
+    if (b0 == 64) {
+        if (n - 1 <= 59) { return std::strn::sub(source, 1, n - 1); };
+        return "..." + std::strn::sub(source, n - 56, 56);
+    };
+    var nl: int = std::strn::find(source, "\n");
+    var[mut] end_pos: int = n;
+    var[mut] truncated: bol = false;
+    if (nl >= 0) { end_pos = nl; truncated = true; };
+    if (end_pos > 45) { end_pos = 45; truncated = true; };
+    var snippet: str = std::strn::sub(source, 0, end_pos);
+    if (truncated) {
+        return "[string \"" + snippet + "...\"]";
+    };
+    return "[string \"" + snippet + "\"]";
+};
+
+// Get line number for a Lua frame at its current PC.
+fun[exp] frame_current_line(vm[bor]: heap::Vm, tid: int, fidx: int): int = {
+    var cid: int = vm.threads[tid].frames[fidx].closure_id;
+    if (cid < 0) { return -1; };
+    var pid: int = vm.closures[cid].proto_id;
+    var pc: int = vm.threads[tid].frames[fidx].pc;
+    var idx: int = pc - 1;
+    if (idx < 0) { idx = 0; };
+    if (idx < .len(vm.protos[pid].lines)) {
+        return vm.protos[pid].lines[idx];
+    };
+    return vm.protos[pid].line_defined;
+};
+
+// Resolve chunk:line: prefix for error(msg, level) where level >= 1.
+fun[exp] get_error_location(vm[bor]: heap::Vm, tid: int, level: int): str = {
+    if (level <= 0) { return ""; };
+    var flen: int = .len(vm.threads[tid].frames);
+    var[mut] count: int = 0;
+    var[mut] i: int = flen - 1;
+    while (i >= 0) {
+        var fk: int = vm.threads[tid].frames[i].kind;
+        if (fk == heap::FRAME_LUA or fk == heap::FRAME_NATIVE or fk == heap::FRAME_PCALL or fk == heap::FRAME_XPCALL) {
+            count = count + 1;
+            if (count == level) {
+                if (fk == heap::FRAME_LUA) {
+                    var cid: int = vm.threads[tid].frames[i].closure_id;
+                    var pid: int = vm.closures[cid].proto_id;
+                    var src: str = format_short_src(vm.protos[pid].source);
+                    var ln: int = frame_current_line(vm, tid, i);
+                    return src + ":" + std::fmt::int_to_str(ln) + ": ";
+                };
+                return "";
+            };
+        };
+        i = i - 1;
+    };
+    return "";
+};
+
+// Format Lua stack traceback string for debug.traceback and unhandled errors.
+fun[exp] build_traceback(vm[bor]: heap::Vm, tid: int, msg: str, start_level: int): str = {
+    var[mut] out: str = "";
+    if (.len(msg) > 0) {
+        out = msg + "\n";
+    };
+    out = out + "stack traceback:";
+    var flen: int = .len(vm.threads[tid].frames);
+    var[mut] depth: int = 0;
+    var[mut] printed: int = 0;
+    var[mut] i: int = flen - 1;
+    while (i >= 0) {
+        var fk: int = vm.threads[tid].frames[i].kind;
+        if (fk == heap::FRAME_LUA or fk == heap::FRAME_NATIVE) {
+            if (depth >= start_level) {
+                if (printed < 20) {
+                    if (fk == heap::FRAME_LUA) {
+                        var cid: int = vm.threads[tid].frames[i].closure_id;
+                        var pid: int = vm.closures[cid].proto_id;
+                        var src: str = format_short_src(vm.protos[pid].source);
+                        var ln: int = frame_current_line(vm, tid, i);
+                        var[mut] label: str = "in main chunk";
+                        if (vm.protos[pid].line_defined > 0) {
+                            label = "in function <" + src + ":" + std::fmt::int_to_str(vm.protos[pid].line_defined) + ">";
+                        };
+                        out = out + "\n\t" + src + ":" + std::fmt::int_to_str(ln) + ": " + label;
+                        if (vm.threads[tid].frames[i].is_tail) {
+                            out = out + "\n\t(...tail calls...)";
+                        };
+                    } else {
+                        var nid: int = vm.threads[tid].frames[i].native_id;
+                        var nname: str = vm.callbacks[nid].name;
+                        out = out + "\n\t[C]: in function '" + nname + "'";
+                    };
+                    printed = printed + 1;
+                };
+            };
+            depth = depth + 1;
+        };
+        i = i - 1;
+    };
+    return out;
+};
+
+// Resolve __call chain up to MAX_META_CHAIN, returning final callable and prepended receiver args.
+typ[exp] ResolvedCall: rec = {
+    is_closure: bol,
+    id: int,
+    prepended: vec[value::Value],
+};
+
+fun[exp] resolve_callable(vm[bor]: heap::Vm, target: value::Value): ResolvedCall / str = {
+    var[mut] cur: value::Value = target;
+    var[mut] prepended: vec[value::Value] = {};
+    var[mut] steps: int = 0;
+    while (steps < heap::MAX_META_CHAIN) {
+        when([bor]cur) {
+            is(value::Value::Closure(cid)) {
+                return { is_closure = true, id = cid, prepended = [mov]prepended };
+            }
+            is(value::Value::Native(nid)) {
+                return { is_closure = false, id = nid, prepended = [mov]prepended };
+            }
+            * {
+                var mm: value::Value = get_meta_field(vm, [bor]cur, value::MM_CALL);
+                if (value::is_nil([bor]mm)) {
+                    report "attempt to call a " + value::type_name([bor]cur) + " value";
+                };
+                prepended.push(cur);
+                cur = mm;
+            }
+        };
+        steps = steps + 1;
+    };
+    report "'__call' chain too long; possible loop";
+};
+
+// Push a Lua or Native call frame onto thread `tid`, handling varargs, __call chains, and call-depth limit.
+pro[exp] push_call_frame(
+    vm[mut, bor]: heap::Vm,
+    tid: int,
+    func_val: value::Value,
+    args[bor]: vec[value::Value],
+    ret_dest: int,
+    exp_ret: int,
+    is_tail: bol,
+): int / str = {
+    var rc: ResolvedCall = resolve_callable([bor]vm, func_val) || report;
+    var[mut] all_args: vec[value::Value] = {};
+    var pn: int = .len(rc.prepended);
+    var[mut] i: int = pn - 1;
+    while (i >= 0) {
+        all_args.push(rc.prepended[i]);
+        i = i - 1;
+    };
+    var an: int = .len(args);
+    i = 0;
+    while (i < an) {
+        all_args.push(args[i]);
+        i = i + 1;
+    };
+    var total_args: int = .len(all_args);
+
+    if (not is_tail) {
+        if (.len(vm.threads[tid].frames) >= vm.threads[tid].max_call_depth) {
+            report "stack overflow";
+        };
+    };
+
+    var[mut] new_base: int = .len(vm.threads[tid].stack);
+    if (is_tail and .len(vm.threads[tid].frames) > 0) {
+        var top_fi: int = .len(vm.threads[tid].frames) - 1;
+        var prev_base: int = vm.threads[tid].frames[top_fi].base;
+        var prev_va: int = vm.threads[tid].frames[top_fi].vararg_base;
+        var prev_ret_dest: int = vm.threads[tid].frames[top_fi].return_dest;
+        var prev_exp_ret: int = vm.threads[tid].frames[top_fi].expected_results;
+        var close_from: int = .min(prev_base, prev_va);
+        heap::close_upvalues_from(vm, tid, close_from);
+        vm.threads[tid].frames.pop();
+        vm.threads[tid].stack.truncate(close_from);
+        new_base = close_from;
+        return push_call_resolved(vm, tid, [bor]rc, [bor]all_args, new_base, prev_ret_dest, prev_exp_ret, true);
+    };
+    return push_call_resolved(vm, tid, [bor]rc, [bor]all_args, new_base, ret_dest, exp_ret, false);
+};
+
+pro push_call_resolved(
+    vm[mut, bor]: heap::Vm,
+    tid: int,
+    rc[bor]: ResolvedCall,
+    all_args[bor]: vec[value::Value],
+    frame_start: int,
+    ret_dest: int,
+    exp_ret: int,
+    is_tail: bol,
+): int = {
+    var total_args: int = .len(all_args);
+    if (rc.is_closure) {
+        var cid: int = rc.id;
+        var pid: int = vm.closures[cid].proto_id;
+        var nparams: int = vm.protos[pid].num_params;
+        var is_va: bol = vm.protos[pid].is_vararg;
+        var stack_sz: int = vm.protos[pid].stack_size;
+
+        var va_base: int = frame_start;
+        var[mut] va_count: int = 0;
+        var[mut] reg_base: int = frame_start;
+        if (is_va and total_args > nparams) {
+            va_count = total_args - nparams;
+            heap::thread_ensure_stack(vm, tid, va_base + va_count);
+            var[mut] vi: int = 0;
+            while (vi < va_count) {
+                vm.threads[tid].stack[va_base + vi] = all_args[nparams + vi];
+                vi = vi + 1;
+            };
+            reg_base = va_base + va_count;
+        };
+        heap::thread_ensure_stack(vm, tid, reg_base + stack_sz);
+        var[mut] pi: int = 0;
+        while (pi < stack_sz) {
+            if (pi < nparams and pi < total_args) {
+                vm.threads[tid].stack[reg_base + pi] = all_args[pi];
+            } else {
+                vm.threads[tid].stack[reg_base + pi] = value::Value::Nil;
+            };
+            pi = pi + 1;
+        };
+        var[mut] fr: heap::CallFrame = heap::default_frame();
+        fr.kind = heap::FRAME_LUA;
+        fr.closure_id = cid;
+        fr.base = reg_base;
+        fr.pc = 0;
+        fr.expected_results = exp_ret;
+        fr.return_dest = ret_dest;
+        fr.vararg_base = va_base;
+        fr.vararg_count = va_count;
+        fr.is_tail = is_tail;
+        vm.threads[tid].frames.push([mov]fr);
+        return 0;
+    };
+
+    // Native callback frame.
+    heap::thread_ensure_stack(vm, tid, frame_start + total_args);
+    var[mut] ai: int = 0;
+    while (ai < total_args) {
+        vm.threads[tid].stack[frame_start + ai] = all_args[ai];
+        ai = ai + 1;
+    };
+    var[mut] fr: heap::CallFrame = heap::default_frame();
+    fr.kind = heap::FRAME_NATIVE;
+    fr.native_id = rc.id;
+    fr.base = frame_start;
+    fr.cont_a = total_args;
+    fr.expected_results = exp_ret;
+    fr.return_dest = ret_dest;
+    fr.vararg_base = frame_start;
+    fr.is_tail = is_tail;
+    vm.threads[tid].frames.push([mov]fr);
+    return 0;
+};
+
+// Deliver `nret` values from `results` into `ret_dest` of thread `tid` respecting `exp_ret` (-1 = VAR_MULTI).
+pro[exp] deliver_results(vm[mut, bor]: heap::Vm, tid: int, results[bor]: vec[value::Value], ret_dest: int, exp_ret: int): non = {
+    var nret: int = .len(results);
+    if (exp_ret == value::VAR_MULTI) {
+        vm.threads[tid].stack.truncate(ret_dest);
+        var[mut] i: int = 0;
+        while (i < nret) {
+            vm.threads[tid].stack.push(results[i]);
+            i = i + 1;
+        };
+        return;
+    };
+    heap::thread_ensure_stack(vm, tid, ret_dest + exp_ret);
+    var[mut] i: int = 0;
+    while (i < exp_ret) {
+        if (i < nret) {
+            vm.threads[tid].stack[ret_dest + i] = results[i];
+        } else {
+            vm.threads[tid].stack[ret_dest + i] = value::Value::Nil;
+        };
+        i = i + 1;
+    };
+    return;
+};
+
+// Check whether any TBC (<close>) slots exist at stack_idx >= min_stack on thread tid.
+fun[exp] has_tbc_from(vm[bor]: heap::Vm, tid: int, min_stack: int): bol = {
+    var n: int = .len(vm.threads[tid].tbc_slots);
+    if (n == 0) { return false; };
+    return vm.threads[tid].tbc_slots[n - 1].stack_idx >= min_stack;
+};
+
+// Pop the topmost TBC slot >= min_stack and schedule its __close(val, err) call if non-nil/non-false.
+// Returns 1 if a __close call was pushed, 0 if no more TBC slots >= min_stack, or error string.
+pro[exp] step_close_tbc(vm[mut, bor]: heap::Vm, tid: int, min_stack: int, err_val: value::Value, close_dest: int): int / str = {
+    while (.len(vm.threads[tid].tbc_slots) > 0) {
+        var top_i: int = .len(vm.threads[tid].tbc_slots) - 1;
+        var sidx: int = vm.threads[tid].tbc_slots[top_i].stack_idx;
+        if (sidx < min_stack) {
+            return 0;
+        };
+        vm.threads[tid].tbc_slots.pop();
+        var[mut] slot_val: value::Value = value::Value::Nil;
+        if (sidx < .len(vm.threads[tid].stack)) {
+            slot_val = vm.threads[tid].stack[sidx];
+        };
+        if (value::is_truthy([bor]slot_val)) {
+            var close_mm: value::Value = get_meta_field([bor]vm, [bor]slot_val, value::MM_CLOSE);
+            if (value::is_nil([bor]close_mm)) {
+                report "variable got a non-closable value";
+            };
+            var cargs: vec[value::Value] = { slot_val, err_val };
+            var _p: int = push_call_frame(vm, tid, close_mm, [bor]cargs, close_dest, 0, false) || report;
+            return 1;
+        };
+    };
+    return 0;
+};

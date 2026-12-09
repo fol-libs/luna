@@ -1,0 +1,266 @@
+// Lua 5.4 string standard library registration and core string routines.
+
+con STR_BYTE: int = 1;
+con STR_CHAR: int = 2;
+con STR_DUMP: int = 3;
+con STR_FIND: int = 4;
+con STR_FORMAT: int = 5;
+con STR_GMATCH: int = 6;
+con STR_GMATCH_ITER: int = 7;
+con STR_GSUB: int = 8;
+con STR_LEN: int = 9;
+con STR_LOWER: int = 10;
+con STR_MATCH: int = 11;
+con STR_PACK: int = 12;
+con STR_PACKSIZE: int = 13;
+con STR_REP: int = 14;
+con STR_REVERSE: int = 15;
+con STR_SUB: int = 16;
+con STR_UNPACK: int = 17;
+con STR_UPPER: int = 18;
+
+pro[exp] load_string(v[mut, bor]: heap::Vm): non = {
+    var st: int = heap::table_new(v, 0, 24);
+    heap::register_native(v, st, "byte", NK_STRING, STR_BYTE);
+    heap::register_native(v, st, "char", NK_STRING, STR_CHAR);
+    heap::register_native(v, st, "dump", NK_STRING, STR_DUMP);
+    heap::register_native(v, st, "find", NK_STRING, STR_FIND);
+    heap::register_native(v, st, "format", NK_STRING, STR_FORMAT);
+    heap::register_native(v, st, "gmatch", NK_STRING, STR_GMATCH);
+    heap::register_native(v, st, "gsub", NK_STRING, STR_GSUB);
+    heap::register_native(v, st, "len", NK_STRING, STR_LEN);
+    heap::register_native(v, st, "lower", NK_STRING, STR_LOWER);
+    heap::register_native(v, st, "match", NK_STRING, STR_MATCH);
+    heap::register_native(v, st, "pack", NK_STRING, STR_PACK);
+    heap::register_native(v, st, "packsize", NK_STRING, STR_PACKSIZE);
+    heap::register_native(v, st, "rep", NK_STRING, STR_REP);
+    heap::register_native(v, st, "reverse", NK_STRING, STR_REVERSE);
+    heap::register_native(v, st, "sub", NK_STRING, STR_SUB);
+    heap::register_native(v, st, "unpack", NK_STRING, STR_UNPACK);
+    heap::register_native(v, st, "upper", NK_STRING, STR_UPPER);
+    heap::set_global_str(v, "string", value::Value::Table(st));
+    // Attach string library as __index on the shared string metatable.
+    var smt: int = v.string_mt;
+    heap::set_field_str(v, smt, "__index", value::Value::Table(st));
+    return;
+};
+
+fun str_clamp_pos(pos: int, slen: int): int = {
+    if (pos > 0) { return pos; };
+    if (pos == 0) { return 0; };
+    var p: int = slen + pos + 1;
+    if (p < 0) { return 0; };
+    return p;
+};
+
+pro call_string(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    native_id: int,
+    tag: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): vm::NativeOutcome = {
+    if (argc == -1 and tag == STR_GSUB) {
+        return resume_gsub_cont(v, tid, ret_dest);
+    };
+    if (argc == -1 and tag == STR_FORMAT) {
+        return resume_format_cont(v, tid, ret_dest);
+    };
+    when(tag) {
+        case(STR_LEN) {
+            var b: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "len") || on(e) { return ret_err(e); };
+            return ret_one(v, tid, ret_dest, value::Value::Int(.len(b)));
+        }
+        case(STR_BYTE) {
+            var b: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "byte") || on(e) { return ret_err(e); };
+            var slen: int = .len(b);
+            var i_raw: int = opt_int_arg([bor]v, tid, base, argc, 1, 1, "byte") || on(e) { return ret_err(e); };
+            var i_rel: int = str_clamp_pos(i_raw, slen);
+            var[mut] j_pos: int = i_rel;
+            if (argc >= 3 and not value::is_nil([bor]v.threads[tid].stack[base + 2])) {
+                var j_raw: int = check_int_arg([bor]v, tid, base, argc, 2, "byte") || on(e) { return ret_err(e); };
+                j_pos = str_clamp_pos(j_raw, slen);
+            };
+            var[mut] i_pos: int = i_rel;
+            if (i_pos < 1) { i_pos = 1; };
+            if (j_pos > slen) { j_pos = slen; };
+            if (i_pos > j_pos) { return ret_none(); };
+            if (j_pos - i_pos >= 1000000) { return ret_err("string slice too long"); };
+            var bcnt: int = j_pos - i_pos + 1;
+            if (v.fuel_enabled) {
+                v.fuel_remaining = v.fuel_remaining - bcnt;
+                if (v.fuel_remaining <= 0) {
+                    return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit));
+                };
+            };
+            if (v.memory_limit > 0 and (v.mem_bytes - v.mem_base_bytes) + bcnt * 24 > v.memory_limit) {
+                if (v.gc_running) { heap::gc_collect(v); };
+                if ((v.mem_bytes - v.mem_base_bytes) + bcnt * 24 > v.memory_limit) {
+                    return vm::NativeOutcome::Raise(value::make_err_memory(v.memory_limit));
+                };
+            };
+            var[mut] out: vec[value::Value] = {};
+            var[mut] k: int = i_pos;
+            while (k <= j_pos) {
+                out.push(value::Value::Int(value::u8_to_int(b[k - 1])));
+                k = k + 1;
+            };
+            return ret_vals(v, tid, ret_dest, [bor]out);
+        }
+        case(STR_CHAR) {
+            var[mut] out: vec[u8] = {};
+            out.reserve(argc);
+            var[mut] i: int = 0;
+            while (i < argc) {
+                var iv: int = check_int_arg([bor]v, tid, base, argc, i, "char") || on(e) { return ret_err(e); };
+                if (iv < 0 or iv > 255) {
+                    return ret_err("bad argument #" + std::fmt::int_to_str(i + 1) + " to 'char' (value out of range)");
+                };
+                out.push(value::to_u8(iv));
+                i = i + 1;
+            };
+            var sid: int = heap::intern_bytes(v, [mov]out);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        case(STR_DUMP) {
+            if (v.functional) {
+                return ret_err("string.dump is not available in functional mode");
+            };
+            var fn_v: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var strip: bol = argc >= 2 and value::is_truthy([bor]v.threads[tid].stack[base + 1]);
+            when([bor]fn_v) {
+                is(value::Value::Closure(cid)) {
+                    var pid: int = v.closures[cid].proto_id;
+                    var ulen: int = .len(v.protos[pid].upvalues);
+                    if (ulen > 1 or (ulen == 1 and (not v.protos[pid].upvalues[0].is_local or v.protos[pid].upvalues[0].name != "_ENV"))) {
+                        return ret_err("cannot dump a non-chunk function with upvalues");
+                    };
+                    var dumped: vec[u8] = compiler::dump_proto([bor]v, pid, strip);
+                    var sid: int = heap::intern_bytes(v, [mov]dumped);
+                    return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+                }
+                * { return ret_err("unable to dump given function"); }
+            };
+        }
+        case(STR_LOWER) {
+            var b: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "lower") || on(e) { return ret_err(e); };
+            var n: int = .len(b);
+            var[mut] out: vec[u8] = {};
+            out.reserve(n);
+            var[mut] i: int = 0;
+            while (i < n) {
+                var c: int = value::u8_to_int(b[i]);
+                if (c >= 65 and c <= 90) { out.push(value::to_u8(c + 32)); }
+                else { out.push(b[i]); };
+                i = i + 1;
+            };
+            var sid: int = heap::intern_bytes(v, [mov]out);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        case(STR_UPPER) {
+            var b: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "upper") || on(e) { return ret_err(e); };
+            var n: int = .len(b);
+            var[mut] out: vec[u8] = {};
+            out.reserve(n);
+            var[mut] i: int = 0;
+            while (i < n) {
+                var c: int = value::u8_to_int(b[i]);
+                if (c >= 97 and c <= 122) { out.push(value::to_u8(c - 32)); }
+                else { out.push(b[i]); };
+                i = i + 1;
+            };
+            var sid: int = heap::intern_bytes(v, [mov]out);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        case(STR_REVERSE) {
+            var b: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "reverse") || on(e) { return ret_err(e); };
+            var n: int = .len(b);
+            var[mut] out: vec[u8] = {};
+            out.reserve(n);
+            var[mut] i: int = n - 1;
+            while (i >= 0) {
+                out.push(b[i]);
+                i = i - 1;
+            };
+            var sid: int = heap::intern_bytes(v, [mov]out);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        case(STR_REP) {
+            var b: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "rep") || on(e) { return ret_err(e); };
+            var n: int = check_int_arg([bor]v, tid, base, argc, 1, "rep") || on(e) { return ret_err(e); };
+            var[mut] sep: vec[u8] = {};
+            if (argc >= 3 and not value::is_nil([bor]v.threads[tid].stack[base + 2])) {
+                sep = check_str_bytes_arg(v, tid, base, argc, 2, "rep") || on(e) { return ret_err(e); };
+            };
+            if (n <= 0) {
+                var sid0: int = heap::intern_str(v, "");
+                return ret_one(v, tid, ret_dest, value::Value::Str(sid0));
+            };
+            var blen: int = .len(b);
+            var seplen: int = .len(sep);
+            if (blen == 0 and seplen == 0) {
+                var sid0: int = heap::intern_str(v, "");
+                return ret_one(v, tid, ret_dest, value::Value::Str(sid0));
+            };
+            // Overflow-safe length check against MAX_STRING_LEN (1 GiB).
+            if (blen + seplen > 0) {
+                if (n > value::MAX_STRING_LEN / (blen + seplen) + 1) {
+                    return ret_err("resulting string too large");
+                };
+                var total: int = n * blen + (n - 1) * seplen;
+                if (total > value::MAX_STRING_LEN or total < 0) {
+                    return ret_err("resulting string too large");
+                };
+                if (v.memory_limit > 0) {
+                    if ((v.mem_bytes - v.mem_base_bytes) + total > v.memory_limit and v.gc_running) {
+                        heap::gc_collect(v);
+                    };
+                    if ((v.mem_bytes - v.mem_base_bytes) + total > v.memory_limit) {
+                        return vm::NativeOutcome::Raise(value::make_err_memory(v.memory_limit));
+                    };
+                };
+            };
+            var[mut] out: vec[u8] = {};
+            var[mut] i: int = 0;
+            while (i < n) {
+                if (i > 0 and seplen > 0) {
+                    value::bytes_push_vec([mut, bor]out, [bor]sep);
+                };
+                value::bytes_push_vec([mut, bor]out, [bor]b);
+                i = i + 1;
+            };
+            var sid: int = heap::intern_bytes(v, [mov]out);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        case(STR_SUB) {
+            var b: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "sub") || on(e) { return ret_err(e); };
+            var slen: int = .len(b);
+            var i_raw: int = check_int_arg([bor]v, tid, base, argc, 1, "sub") || on(e) { return ret_err(e); };
+            var j_raw: int = opt_int_arg([bor]v, tid, base, argc, 2, -1, "sub") || on(e) { return ret_err(e); };
+            var[mut] i_pos: int = str_clamp_pos(i_raw, slen);
+            var[mut] j_pos: int = str_clamp_pos(j_raw, slen);
+            if (i_pos < 1) { i_pos = 1; };
+            if (j_pos > slen) { j_pos = slen; };
+            if (i_pos > j_pos) {
+                var sid0: int = heap::intern_str(v, "");
+                return ret_one(v, tid, ret_dest, value::Value::Str(sid0));
+            };
+            var sl: vec[u8] = value::bytes_slice([bor]b, i_pos - 1, j_pos);
+            var sid: int = heap::intern_bytes(v, [mov]sl);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        case(STR_FIND) { return str_find_impl(v, tid, base, argc, ret_dest); }
+        case(STR_MATCH) { return str_match_impl(v, tid, base, argc, ret_dest); }
+        case(STR_GMATCH) { return str_gmatch_impl(v, tid, base, argc, ret_dest); }
+        case(STR_GMATCH_ITER) { return str_gmatch_step(v, tid, native_id, ret_dest); }
+        case(STR_GSUB) { return str_gsub_impl(v, tid, native_id, base, argc, ret_dest, exp_ret); }
+        case(STR_FORMAT) { return str_format_impl(v, tid, native_id, base, argc, ret_dest, exp_ret); }
+        case(STR_PACK) { return str_pack_impl(v, tid, base, argc, ret_dest); }
+        case(STR_PACKSIZE) { return str_packsize_impl(v, tid, base, argc, ret_dest); }
+        case(STR_UNPACK) { return str_unpack_impl(v, tid, base, argc, ret_dest); }
+        * { return ret_err("unknown string function"); }
+    };
+};

@@ -1,0 +1,1525 @@
+// Functional VM construction, pure stdlib overrides, private lib.lua natives,
+// root-confined import/read_file/read_dir, registration Api, schema checking, and cache.
+
+con FUNC_FORMAT: str = "luna-functional-1";
+con FUNC_VERSION: str = "0.7.1";
+con FUNC_DEFAULT_FUEL: int = 4294967296;
+con FUNC_DEFAULT_MEMORY: int = 1073741824;
+
+// Native callback tags under stdlib::NK_FUNC.
+con FUNC_NEXT: int = 1;
+con FUNC_PAIRS: int = 2;
+con FUNC_PAIRS_ITER: int = 3;
+con FUNC_LOAD: int = 4;
+con FUNC_NATIVE_ENCODE: int = 5;
+con FUNC_NATIVE_DECODE: int = 6;
+con FUNC_NATIVE_FREEZE: int = 7;
+con FUNC_NATIVE_SAME_CODE: int = 8;
+con FUNC_NATIVE_CAPTURES: int = 9;
+con FUNC_NATIVE_IMPORTED: int = 10;
+con FUNC_NATIVE_CALLER: int = 11;
+con FUNC_IMPORT: int = 12;
+con FUNC_READ_FILE: int = 13;
+con FUNC_READ_DIR: int = 14;
+con FUNC_AK_RECORD: int = 15;
+con FUNC_AK_RETURNING: int = 16;
+
+// Registration API entry kinds.
+con[exp] AK_RECORD: int = 0;
+con[exp] AK_RETURNING: int = 1;
+con[exp] AK_VALUE: int = 2;
+
+typ[exp] ApiEntry: rec = {
+    path: str,
+    kind: int,
+    data: DataStore,
+};
+
+typ[exp] Api: rec = {
+    entries: vec[ApiEntry],
+};
+
+typ[exp] EvalOptions: rec = {
+    inputs: DataStore,
+    has_api: bol,
+    api_name: str,
+    api: Api,
+    has_schema: bol,
+    schema_path: str,
+    has_cache: bol,
+    cache_dir: str,
+    has_root: bol,
+    root_dir: str,
+    fuel: int,
+    has_memory: bol,
+    memory_limit: int,
+};
+
+typ[exp] Evaluated: rec = {
+    value: DataStore,
+    declarations: DataStore,
+    files: vec[FileHashEntry],
+    input_hash: str,
+    output_hash: str,
+    cached: bol,
+};
+
+fun[exp] api_new(): Api = {
+    return { entries = {} };
+};
+
+pro[exp] api_record(a[mut, bor]: Api, path: str): non = {
+    var empty: DataStore = new_data_store();
+    var ent: ApiEntry = { path = path, kind = AK_RECORD, data = [mov]empty };
+    a.entries.push([mov]ent);
+    return;
+};
+
+pro[exp] api_returning(a[mut, bor]: Api, path: str, ds: DataStore): non = {
+    var ent: ApiEntry = { path = path, kind = AK_RETURNING, data = [mov]ds };
+    a.entries.push([mov]ent);
+    return;
+};
+
+pro[exp] api_value(a[mut, bor]: Api, path: str, ds: DataStore): non = {
+    var ent: ApiEntry = { path = path, kind = AK_VALUE, data = [mov]ds };
+    a.entries.push([mov]ent);
+    return;
+};
+
+pro[exp] default_eval_options(): EvalOptions = {
+    var[mut] inp: DataStore = new_data_store();
+    var empty_pairs: vec[DataPair] = {};
+    var root: int = data_add_map([mut, bor]inp, [mov]empty_pairs, "") || on(_e) { 0 };
+    inp.root = root;
+    return {
+        inputs = [mov]inp,
+        has_api = false,
+        api_name = "",
+        api = api_new(),
+        has_schema = false,
+        schema_path = "",
+        has_cache = false,
+        cache_dir = "",
+        has_root = false,
+        root_dir = "",
+        fuel = FUNC_DEFAULT_FUEL,
+        has_memory = true,
+        memory_limit = FUNC_DEFAULT_MEMORY,
+    };
+};
+
+// Create a fresh environment table inheriting reads from `parent_tid`.
+pro[exp] environment_over(v[mut, bor]: heap::Vm, parent_tid: int): int = {
+    var mt: int = heap::table_new(v, 0, 2);
+    var idx_sid: int = v.meta_str_ids[value::MM_INDEX];
+    var _s: int = heap::table_raw_set(v, mt, value::Value::Str(idx_sid), value::Value::Table(parent_tid)) || on(_e) { 0 };
+    v.tables[mt].readonly = true;
+    var env: int = heap::table_new(v, 0, 8);
+    v.tables[env].metatable = mt;
+    return env;
+};
+
+// Resolve `name` strictly inside `root_dir`, rejecting '.', '..', leading '/', and symlink escapes.
+pro resolve_in_root(root_dir: str, name: str): str / str = {
+    if (.len(name) == 0 or std::path::is_absolute(name)) {
+        report "import names are relative paths inside the root, without '.' or '..'";
+    };
+    var parts: vec[str] = std::strn::split(name, "/");
+    var n: int = .len(parts);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var seg: str = parts[i];
+        if (.len(seg) == 0 or seg == "." or seg == "..") {
+            report "import names are relative paths inside the root, without '.' or '..'";
+        };
+        i = i + 1;
+    };
+    var joined: str = std::path::join(root_dir, name);
+    var canon: str = std::fs::resolve(joined);
+    if (.len(canon) == 0) {
+        report std::os::error();
+    };
+    var[mut] root_prefix: str = root_dir + "/";
+    if (std::strn::ends_with(root_dir, "/")) { root_prefix = root_dir; };
+    if (canon != root_dir and not std::strn::starts_with(canon, root_prefix)) {
+        report "the import resolves outside the root";
+    };
+    return canon;
+};
+
+// Read directory entries inside `root_dir` as canonical DataStore map { name = "file"|"directory"|"other" }.
+pro read_dir_listing(root_dir: str, name: str): DataStore / str = {
+    var[mut] target: str = "";
+    if (name == ".") {
+        target = root_dir;
+    } else {
+        target = resolve_in_root(root_dir, name) || report;
+    };
+    if (not .is_dir(target)) {
+        report "not a directory";
+    };
+    var names: vec[str] = .dir_entries(target);
+    if (std::os::failed()) {
+        report std::os::error();
+    };
+    var[mut] ds: DataStore = new_data_store();
+    var[mut] pairs: vec[DataPair] = {};
+    var n: int = .len(names);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var ename: str = names[i];
+        var epath: str = std::path::join(target, ename);
+        var[mut] kind_s: str = "other";
+        var st: vec[int] = std::fs::stat(epath);
+        if (.len(st) >= 13) {
+            var mode: int = st[2];
+            if (std::fs::is_dir_mode(mode)) { kind_s = "directory"; }
+            else if (std::fs::is_reg(mode)) { kind_s = "file"; };
+        };
+        var kid: int = data_add_str([mut, bor]ds, ename);
+        var vid: int = data_add_str([mut, bor]ds, kind_s);
+        var dp: DataPair = { key = kid, val = vid };
+        pairs.push([mov]dp);
+        i = i + 1;
+    };
+    var root: int = data_add_map([mut, bor]ds, [mov]pairs, "") || on(e) {
+        report format_data_err([bor]e);
+    };
+    ds.root = root;
+    return ds;
+};
+
+fun func_next_successor(v[bor]: heap::Vm, tbl_id: int, after[bor]: value::Value): vec[value::Value] / str = {
+    if (not value::is_nil(after) and heap::functional_key_rank(after) < 0) {
+        report "cannot iterate a table with " + value::type_name(after) + " keys in functional mode";
+    };
+    var keys: vec[value::Value] = heap::table_sorted_keys_functional(v, tbl_id) || report;
+    var n: int = .len(keys);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var k: value::Value = keys[i];
+        var want: bol = value::is_nil(after) or heap::compare_keys_functional(v, [bor]k, after) > 0;
+        if (want) {
+            var val: value::Value = heap::table_raw_get(v, tbl_id, [bor]k);
+            if (not value::is_nil([bor]val)) {
+                var out: vec[value::Value] = { k, val };
+                return out;
+            };
+        };
+        i = i + 1;
+    };
+    var nil_out: vec[value::Value] = { value::Value::Nil };
+    return nil_out;
+};
+
+fun func_caller_site(v[bor]: heap::Vm, tid: int, skip_lib: bol): opt[str] = {
+    var flen: int = .len(v.threads[tid].frames);
+    if (not skip_lib) {
+        // For import(): inspect only the immediate caller frame below the native frame.
+        var caller_i: int = flen - 2;
+        if (caller_i >= 0 and v.threads[tid].frames[caller_i].kind == heap::FRAME_LUA) {
+            var cid: int = v.threads[tid].frames[caller_i].closure_id;
+            var pid: int = v.closures[cid].proto_id;
+            var[mut] clean: str = v.protos[pid].source;
+            if (std::strn::starts_with(clean, "=")) {
+                clean = .str_sub(clean, 1, .len(clean) - 1);
+            };
+            var pc: int = v.threads[tid].frames[caller_i].pc;
+            var[mut] line: int = 0;
+            var lpc: int = pc - 1;
+            if (lpc >= 0 and lpc < .len(v.protos[pid].lines)) {
+                line = v.protos[pid].lines[lpc];
+            } else if (pc >= 0 and pc < .len(v.protos[pid].lines)) {
+                line = v.protos[pid].lines[pc];
+            };
+            return clean + ":" + std::fmt::int_to_str(line);
+        };
+        return nil;
+    };
+    var[mut] i: int = flen - 1;
+    while (i >= 0) {
+        if (v.threads[tid].frames[i].kind == heap::FRAME_LUA) {
+            var cid: int = v.threads[tid].frames[i].closure_id;
+            var pid: int = v.closures[cid].proto_id;
+            var[mut] clean: str = v.protos[pid].source;
+            if (std::strn::starts_with(clean, "=")) {
+                clean = .str_sub(clean, 1, .len(clean) - 1);
+            };
+            if (clean != "lib") {
+                var pc: int = v.threads[tid].frames[i].pc;
+                var[mut] line: int = 0;
+                var lpc: int = pc - 1;
+                if (lpc >= 0 and lpc < .len(v.protos[pid].lines)) {
+                    line = v.protos[pid].lines[lpc];
+                } else if (pc >= 0 and pc < .len(v.protos[pid].lines)) {
+                    line = v.protos[pid].lines[pc];
+                };
+                return clean + ":" + std::fmt::int_to_str(line);
+            };
+        };
+        i = i - 1;
+    };
+    return nil;
+};
+
+fun import_is_active(v[bor]: heap::Vm, name: str): bol = {
+    var n: int = .len(v.func_import_active);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (v.func_import_active[i] == name) { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+pro dispatch_func_cb(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    native_id: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): vm::NativeOutcome = {
+    var tag: int = v.callbacks[native_id].tag;
+
+    if (tag == FUNC_NEXT) {
+        var tbl_id: int = stdlib::check_table_arg([bor]v, tid, base, argc, 0, "next") || on(e) {
+            return stdlib::ret_err(e);
+        };
+        var after: value::Value = stdlib::arg_at([bor]v, tid, base, argc, 1);
+        var[mut] failed: bol = false;
+        var[mut] ferr: str = "";
+        var empty_v: vec[value::Value] = {};
+        var res: vec[value::Value] = func_next_successor([bor]v, tbl_id, [bor]after) || on(e) {
+            failed = true;
+            ferr = e;
+            empty_v
+        };
+        if (failed) { return stdlib::ret_err(ferr); };
+        return stdlib::ret_vals(v, tid, ret_dest, [bor]res);
+    };
+
+    if (tag == FUNC_PAIRS) {
+        var arg0: value::Value = stdlib::arg_at([bor]v, tid, base, argc, 0);
+        var orig_pairs: value::Value = v.callbacks[native_id].upvalues[0];
+        var[mut] use_orig: bol = true;
+        var[mut] tbl_id: int = -1;
+        when([bor]arg0) {
+            is(value::Value::Table(id)) {
+                tbl_id = id;
+                var mt: int = v.tables[id].metatable;
+                if (mt < 0) {
+                    use_orig = false;
+                } else {
+                    var pkey: int = v.meta_str_ids[value::MM_PAIRS];
+                    var pmm: value::Value = heap::table_raw_get_str([bor]v, mt, pkey);
+                    if (value::is_nil([bor]pmm)) { use_orig = false; };
+                };
+            }
+            * { use_orig = true; }
+        };
+        if (use_orig) {
+            var[mut] cargs: vec[value::Value] = {};
+            var[mut] ai: int = 0;
+            while (ai < argc) {
+                cargs.push(v.threads[tid].stack[base + ai]);
+                ai = ai + 1;
+            };
+            var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+            var _p: int = vm::push_call_frame(v, tid, orig_pairs, [bor]cargs, ret_dest, exp_ret, false) || on(e) {
+                return stdlib::ret_err(e);
+            };
+            return vm::NativeOutcome::PushedFrame;
+        };
+        var[mut] failed: bol = false;
+        var[mut] ferr: str = "";
+        var empty_k: vec[value::Value] = {};
+        var keys: vec[value::Value] = heap::table_sorted_keys_functional([bor]v, tbl_id) || on(e) {
+            failed = true;
+            ferr = e;
+            empty_k
+        };
+        if (failed) { return stdlib::ret_err(ferr); };
+        var ud_id: int = heap::userdata_new(v, heap::UD_FUNC_CURSOR, -1, tbl_id, 0, false, "");
+        v.userdata[ud_id].aux_vals = [mov]keys;
+        var upv: vec[value::Value] = { value::Value::UserData(ud_id) };
+        var iter_id: int = heap::native_new(v, stdlib::NK_FUNC, FUNC_PAIRS_ITER, "pairs_iter", [mov]upv);
+        var out: vec[value::Value] = { value::Value::Native(iter_id), value::Value::Table(tbl_id), value::Value::Nil };
+        return stdlib::ret_vals(v, tid, ret_dest, [bor]out);
+    };
+
+    if (tag == FUNC_PAIRS_ITER) {
+        var udv: value::Value = v.callbacks[native_id].upvalues[0];
+        when([bor]udv) {
+            is(value::Value::UserData(ud_id)) {
+                var tbl_id: int = v.userdata[ud_id].handle;
+                var n: int = .len(v.userdata[ud_id].aux_vals);
+                while (v.userdata[ud_id].aux_int < n) {
+                    var pos: int = v.userdata[ud_id].aux_int;
+                    v.userdata[ud_id].aux_int = pos + 1;
+                    var key: value::Value = v.userdata[ud_id].aux_vals[pos];
+                    var val: value::Value = heap::table_raw_get([bor]v, tbl_id, [bor]key);
+                    if (not value::is_nil([bor]val)) {
+                        return stdlib::ret_two(v, tid, ret_dest, key, val);
+                    };
+                };
+                return stdlib::ret_one(v, tid, ret_dest, value::Value::Nil);
+            }
+            * { return stdlib::ret_one(v, tid, ret_dest, value::Value::Nil); }
+        };
+        return stdlib::ret_one(v, tid, ret_dest, value::Value::Nil);
+    };
+
+    if (tag == FUNC_LOAD) {
+        var orig_load: value::Value = v.callbacks[native_id].upvalues[0];
+        var t_sid: int = heap::intern_str(v, "t");
+        var[mut] cargs: vec[value::Value] = {};
+        var n_args: int = .max(argc, 3);
+        var[mut] i: int = 0;
+        while (i < n_args) {
+            if (i == 2) {
+                if (argc >= 3 and not value::is_nil([bor]v.threads[tid].stack[base + 2])) {
+                    cargs.push(v.threads[tid].stack[base + 2]);
+                } else {
+                    cargs.push(value::Value::Str(t_sid));
+                };
+            } else {
+                cargs.push(stdlib::arg_at([bor]v, tid, base, argc, i));
+            };
+            i = i + 1;
+        };
+        var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+        var _p: int = vm::push_call_frame(v, tid, orig_load, [bor]cargs, ret_dest, exp_ret, false) || on(e) {
+            return stdlib::ret_err(e);
+        };
+        return vm::NativeOutcome::PushedFrame;
+    };
+
+    if (tag == FUNC_NATIVE_ENCODE) {
+        var val_arg: value::Value = stdlib::arg_at([bor]v, tid, base, argc, 0);
+        var fmt_str: str = stdlib::check_str_arg(v, tid, base, argc, 1, "encode") || on(e) {
+            return stdlib::ret_err(e);
+        };
+        var pretty_v: value::Value = stdlib::arg_at([bor]v, tid, base, argc, 2);
+        var pretty: bol = false;
+        var[mut] is_pretty: bol = false;
+        when([bor]pretty_v) {
+            is(value::Value::Bool(b)) { is_pretty = b; }
+            * { is_pretty = false; }
+        };
+        var[mut] dsf: bol = false;
+        var[mut] dserr: str = "";
+        var empty_ds: DataStore = new_data_store();
+        var ds: DataStore = data_from_value([bor]v, [bor]val_arg) || on(e) {
+            dsf = true;
+            dserr = "value" + e.path + ": " + e.message;
+            empty_ds
+        };
+        if (dsf) { return stdlib::ret_err(dserr); };
+        var ds_r: int = ds.root;
+        var[mut] out_s: str = "";
+        if (fmt_str == "json") {
+            out_s = data_to_json([bor]ds, ds_r, is_pretty) || on(e) {
+                return stdlib::ret_err("value" + e.path + ": " + e.message);
+            };
+        } else if (fmt_str == "toml") {
+            out_s = data_to_toml([bor]ds, ds_r) || on(e) {
+                return stdlib::ret_err("value" + e.path + ": " + e.message);
+            };
+        } else if (fmt_str == "yaml") {
+            out_s = data_to_yaml([bor]ds, ds_r) || on(e) {
+                return stdlib::ret_err("value" + e.path + ": " + e.message);
+            };
+        } else if (fmt_str == "ini") {
+            out_s = data_to_ini([bor]ds, ds_r) || on(e) {
+                return stdlib::ret_err("value" + e.path + ": " + e.message);
+            };
+        } else {
+            return stdlib::ret_err("unknown encoding");
+        };
+        var sid: int = heap::intern_str(v, out_s);
+        return stdlib::ret_one(v, tid, ret_dest, value::Value::Str(sid));
+    };
+
+    if (tag == FUNC_NATIVE_DECODE) {
+        var raw_arg: value::Value = stdlib::arg_at([bor]v, tid, base, argc, 0);
+        var[mut] raw_bytes: vec[u8] = {};
+        when([bor]raw_arg) {
+            is(value::Value::Str(sid)) { raw_bytes = v.strings[sid].bytes; }
+            * { return stdlib::ret_err("bad argument #1 to 'decode' (string expected)"); }
+        };
+        if (.len(raw_bytes) > 0 and .utf8_prefix_len(raw_bytes) != .len(raw_bytes)) {
+            return stdlib::ret_err("the text is not UTF-8");
+        };
+        var text: str = .str_from_bytes(raw_bytes);
+        var fmt_str: str = stdlib::check_str_arg(v, tid, base, argc, 1, "decode") || on(e) {
+            return stdlib::ret_err(e);
+        };
+        var[mut] dfail: bol = false;
+        var[mut] derr: str = "";
+        var[mut] ds: DataStore = new_data_store();
+        if (fmt_str == "json") {
+            ds = data_from_json(text) || on(e) { dfail = true; derr = format_data_err([bor]e); new_data_store() };
+        } else if (fmt_str == "toml") {
+            ds = data_from_toml(text) || on(e) { dfail = true; derr = format_data_err([bor]e); new_data_store() };
+        } else {
+            return stdlib::ret_err("unknown encoding");
+        };
+        if (dfail) { return stdlib::ret_err(derr); };
+        var ds_r2: int = ds.root;
+        var out_v: value::Value = data_to_value(v, [bor]ds, ds_r2) || on(e) {
+            return stdlib::ret_err(format_data_err([bor]e));
+        };
+        return stdlib::ret_one(v, tid, ret_dest, out_v);
+    };
+
+    if (tag == FUNC_NATIVE_FREEZE) {
+        var av: value::Value = stdlib::arg_at([bor]v, tid, base, argc, 0);
+        heap::deep_freeze(v, av);
+        return stdlib::ret_one(v, tid, ret_dest, av);
+    };
+
+    if (tag == FUNC_NATIVE_SAME_CODE) {
+        var a: value::Value = stdlib::arg_at([bor]v, tid, base, argc, 0);
+        var b: value::Value = stdlib::arg_at([bor]v, tid, base, argc, 1);
+        var[mut] same: bol = false;
+        when([bor]a) {
+            is(value::Value::Closure(ca)) {
+                when([bor]b) {
+                    is(value::Value::Closure(cb)) {
+                        same = (v.closures[ca].proto_id == v.closures[cb].proto_id);
+                    }
+                    * { }
+                };
+            }
+            * { }
+        };
+        return stdlib::ret_one(v, tid, ret_dest, value::Value::Bool(same));
+    };
+
+    if (tag == FUNC_NATIVE_CAPTURES) {
+        var av: value::Value = stdlib::arg_at([bor]v, tid, base, argc, 0);
+        var out_tid: int = heap::table_new(v, 4, 0);
+        when([bor]av) {
+            is(value::Value::Closure(cid)) {
+                var uvs: vec[int] = v.closures[cid].upvalues;
+                var n: int = .len(uvs);
+                var[mut] i: int = 0;
+                while (i < n) {
+                    var uv_val: value::Value = heap::upvalue_get([bor]v, uvs[i]);
+                    var _s: int = heap::table_raw_set(v, out_tid, value::Value::Int(i + 1), uv_val) || on(_e) { 0 };
+                    i = i + 1;
+                };
+            }
+            * { }
+        };
+        return stdlib::ret_one(v, tid, ret_dest, value::Value::Table(out_tid));
+    };
+
+    if (tag == FUNC_NATIVE_IMPORTED) {
+        var av: value::Value = stdlib::arg_at([bor]v, tid, base, argc, 0);
+        var[mut] is_obj: bol = false;
+        when([bor]av) {
+            is(value::Value::Table(_)) { is_obj = true; }
+            is(value::Value::Closure(_)) { is_obj = true; }
+            is(value::Value::Native(_)) { is_obj = true; }
+            * { }
+        };
+        if (not is_obj) {
+            return stdlib::ret_one(v, tid, ret_dest, value::Value::Nil);
+        };
+        var reg_id: int = v.registry_table;
+        var nt_val: value::Value = heap::table_raw_get_cstr([bor]v, reg_id, "_LUNA_IMPORT_NAMES");
+        when([bor]nt_val) {
+            is(value::Value::Table(nt_id)) {
+                var found: value::Value = heap::table_raw_get([bor]v, nt_id, [bor]av);
+                return stdlib::ret_one(v, tid, ret_dest, found);
+            }
+            * { return stdlib::ret_one(v, tid, ret_dest, value::Value::Nil); }
+        };
+        return stdlib::ret_one(v, tid, ret_dest, value::Value::Nil);
+    };
+
+    if (tag == FUNC_NATIVE_CALLER) {
+        var site_opt: opt[str] = func_caller_site([bor]v, tid, true);
+        when(site_opt) {
+            on(s) {
+                var sid: int = heap::intern_str(v, s);
+                return stdlib::ret_one(v, tid, ret_dest, value::Value::Str(sid));
+            }
+            * { return stdlib::ret_one(v, tid, ret_dest, value::Value::Nil); }
+        };
+        return stdlib::ret_one(v, tid, ret_dest, value::Value::Nil);
+    };
+
+    if (tag == FUNC_READ_FILE) {
+        var av: value::Value = stdlib::arg_at([bor]v, tid, base, argc, 0);
+        var[mut] name_bytes: vec[u8] = {};
+        when([bor]av) {
+            is(value::Value::Str(sid)) { name_bytes = v.strings[sid].bytes; }
+            * { return stdlib::ret_err("bad argument #1 to 'read_file' (string expected)"); }
+        };
+        if (.len(name_bytes) > 0 and .utf8_prefix_len(name_bytes) != .len(name_bytes)) {
+            return stdlib::ret_err("read_file: the name is not UTF-8");
+        };
+        var fname: str = .str_from_bytes(name_bytes);
+        var froot: str = v.func_root;
+        var resolved: str = resolve_in_root(froot, fname) || on(e) {
+            return stdlib::ret_err("cannot read '" + fname + "': " + e);
+        };
+        if (.is_dir(resolved)) {
+            return stdlib::ret_err("cannot read '" + fname + "': Is a directory");
+        };
+        var rfh: int = std::fs::open_read(resolved);
+        if (rfh < 0) {
+            return stdlib::ret_err("cannot read '" + fname + "': " + std::os::error());
+        };
+        std::fs::close(rfh);
+        var raw: vec[u8] = .read_bytes(resolved);
+        if (std::os::failed()) {
+            return stdlib::ret_err("cannot read '" + fname + "': " + std::os::error());
+        };
+        v.func_files.insert(fname, content_hash_bytes([bor]raw));
+        var sid: int = heap::intern_bytes(v, [mov]raw);
+        return stdlib::ret_one(v, tid, ret_dest, value::Value::Str(sid));
+    };
+
+    if (tag == FUNC_READ_DIR) {
+        var av: value::Value = stdlib::arg_at([bor]v, tid, base, argc, 0);
+        var[mut] name_bytes: vec[u8] = {};
+        when([bor]av) {
+            is(value::Value::Str(sid)) { name_bytes = v.strings[sid].bytes; }
+            * { return stdlib::ret_err("bad argument #1 to 'read_dir' (string expected)"); }
+        };
+        if (.len(name_bytes) > 0 and .utf8_prefix_len(name_bytes) != .len(name_bytes)) {
+            return stdlib::ret_err("read_dir: the name is not UTF-8");
+        };
+        var dname: str = .str_from_bytes(name_bytes);
+        var froot: str = v.func_root;
+        var[mut] lfail: bol = false;
+        var[mut] lerr: str = "";
+        var empty_lds: DataStore = new_data_store();
+        var listing: DataStore = read_dir_listing(froot, dname) || on(e) {
+            lfail = true;
+            lerr = "cannot read the directory '" + dname + "': " + e;
+            empty_lds
+        };
+        if (lfail) { return stdlib::ret_err(lerr); };
+        var lr: int = listing.root;
+        var canon: vec[u8] = data_canonical([bor]listing, lr);
+        v.func_files.insert(dname + "/", content_hash_bytes([bor]canon));
+        var lv: value::Value = data_to_value(v, [bor]listing, lr) || on(e) {
+            return stdlib::ret_err("cannot read the directory '" + dname + "': " + format_data_err([bor]e));
+        };
+        heap::deep_freeze(v, lv);
+        return stdlib::ret_one(v, tid, ret_dest, lv);
+    };
+
+    if (tag == FUNC_IMPORT) {
+        var av: value::Value = stdlib::arg_at([bor]v, tid, base, argc, 0);
+        var[mut] name_bytes: vec[u8] = {};
+        when([bor]av) {
+            is(value::Value::Str(sid)) { name_bytes = v.strings[sid].bytes; }
+            * { return stdlib::ret_err("bad argument #1 to 'import' (string expected)"); }
+        };
+        if (.len(name_bytes) > 0 and .utf8_prefix_len(name_bytes) != .len(name_bytes)) {
+            return stdlib::ret_err("import name must be UTF-8");
+        };
+        var name: str = .str_from_bytes(name_bytes);
+        if (v.func_import_cache.contains(name)) {
+            var cached_v: value::Value = v.func_import_cache[name];
+            return stdlib::ret_one(v, tid, ret_dest, cached_v);
+        };
+        var site_opt: opt[str] = func_caller_site([bor]v, tid, false);
+        var[mut] site: str = "";
+        when(site_opt) {
+            on(s) { site = s; }
+            * {
+                var slen: int = .len(v.func_import_stack);
+                if (slen > 0) {
+                    site = v.func_import_stack[slen - 1] + " (in a tail call)";
+                } else {
+                    site = "the root chunk (in a tail call)";
+                };
+            }
+        };
+        if (import_is_active([bor]v, name)) {
+            return stdlib::ret_err("import cycle through '" + name + "', imported from " + site);
+        };
+        var froot: str = v.func_root;
+        var resolved: str = resolve_in_root(froot, name) || on(e) {
+            return stdlib::ret_err("cannot import '" + name + "' from " + site + ": " + e);
+        };
+        if (.is_dir(resolved)) {
+            return stdlib::ret_err("cannot import '" + name + "' from " + site + ": Is a directory");
+        };
+        var ifh: int = std::fs::open_read(resolved);
+        if (ifh < 0) {
+            return stdlib::ret_err("cannot import '" + name + "' from " + site + ": " + std::os::error());
+        };
+        std::fs::close(ifh);
+        var source: vec[u8] = .read_bytes(resolved);
+        if (std::os::failed()) {
+            return stdlib::ret_err("cannot import '" + name + "' from " + site + ": " + std::os::error());
+        };
+        v.func_files.insert(name, content_hash_bytes([bor]source));
+
+        if (std::strn::ends_with(name, ".json") or std::strn::ends_with(name, ".toml")) {
+            if (.len(source) > 0 and .utf8_prefix_len(source) != .len(source)) {
+                return stdlib::ret_err("cannot import '" + name + "' from " + site + ": the file is not UTF-8");
+            };
+            var text: str = .str_from_bytes(source);
+            var[mut] pfail: bol = false;
+            var[mut] perr: str = "";
+            var[mut] ds: DataStore = new_data_store();
+            if (std::strn::ends_with(name, ".json")) {
+                ds = data_from_json(text) || on(e) {
+                    pfail = true;
+                    perr = "cannot import '" + name + "' from " + site + ": " + format_data_err([bor]e);
+                    new_data_store()
+                };
+            } else {
+                ds = data_from_toml(text) || on(e) {
+                    pfail = true;
+                    perr = "cannot import '" + name + "' from " + site + ": " + format_data_err([bor]e);
+                    new_data_store()
+                };
+            };
+            if (pfail) { return stdlib::ret_err(perr); };
+            var ds_r3: int = ds.root;
+            var dv: value::Value = data_to_value(v, [bor]ds, ds_r3) || on(e) {
+                return stdlib::ret_err("cannot import '" + name + "' from " + site + ": " + format_data_err([bor]e));
+            };
+            heap::deep_freeze(v, dv);
+            v.func_import_cache.insert(name, dv);
+            return stdlib::ret_one(v, tid, ret_dest, dv);
+        };
+
+        var scope_val: value::Value = v.callbacks[native_id].upvalues[0];
+        var[mut] scope_tid: int = v.globals_table;
+        when([bor]scope_val) {
+            is(value::Value::Table(stid)) { scope_tid = stid; }
+            * { }
+        };
+        var env_tid: int = environment_over(v, scope_tid);
+        var cid: int = compiler::load_chunk(v, [bor]source, "=" + name, "t", value::Value::Table(env_tid)) || on(err) {
+            var[mut] emsg: str = err.msg;
+            if (err.line > 0 and std::strn::find(emsg, "line ") != 0) {
+                emsg = "line " + std::fmt::int_to_str(err.line) + ": " + emsg;
+            };
+            return stdlib::ret_err("cannot import '" + name + "' from " + site + ": " + emsg);
+        };
+        v.func_import_active.push(name);
+        v.func_import_stack.push(name);
+        var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+        var res_slot: int = .len(v.threads[tid].stack);
+        heap::thread_ensure_stack(v, tid, res_slot + 1);
+        var trace_sid: int = heap::intern_str(v, "\n  in '" + name + "', imported from " + site);
+        var[mut] icf: heap::CallFrame = heap::default_frame();
+        icf.kind = heap::FRAME_IMPORT_CONT;
+        icf.base = res_slot;
+        icf.return_dest = ret_dest;
+        icf.expected_results = exp_ret;
+        icf.cont_str = name;
+        icf.cont_b = env_tid;
+        icf.cont_val = value::Value::Str(trace_sid);
+        v.threads[tid].frames.push([mov]icf);
+        var empty_args: vec[value::Value] = {};
+        var _pc: int = vm::push_call_frame(v, tid, value::Value::Closure(cid), [bor]empty_args, res_slot, 1, false) || on(e) {
+            v.threads[tid].frames.pop();
+            v.func_import_active.pop();
+            v.func_import_stack.pop();
+            return stdlib::ret_err(e);
+        };
+        return vm::NativeOutcome::PushedFrame;
+    };
+
+    if (tag == FUNC_AK_RECORD) {
+        var pname_v: value::Value = v.callbacks[native_id].upvalues[0];
+        var[mut] pname: str = "";
+        when([bor]pname_v) {
+            is(value::Value::Str(sid)) { pname = value::bytes_to_str_lossy([bor]v.strings[sid].bytes); }
+            * { }
+        };
+        var[mut] args: vec[value::Value] = {};
+        var[mut] i: int = 0;
+        while (i < argc) {
+            var a: value::Value = v.threads[tid].stack[base + i];
+            heap::deep_freeze(v, a);
+            args.push(a);
+            i = i + 1;
+        };
+        var decl: heap::RecordedDecl = { name = pname, args = [mov]args };
+        v.func_declarations.push([mov]decl);
+        return stdlib::ret_none();
+    };
+
+    if (tag == FUNC_AK_RETURNING) {
+        var rv: value::Value = v.callbacks[native_id].upvalues[0];
+        return stdlib::ret_one(v, tid, ret_dest, rv);
+    };
+
+    return stdlib::ret_err("unknown functional callback");
+};
+
+// Combined native dispatcher supporting both functional and standard library callbacks.
+pro[exp] dispatch_functional(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    native_id: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): vm::NativeOutcome = {
+    if (v.callbacks[native_id].kind == stdlib::NK_FUNC) {
+        return dispatch_func_cb(v, tid, native_id, base, argc, ret_dest, exp_ret);
+    };
+    return stdlib::dispatch_stdlib(v, tid, native_id, base, argc, ret_dest, exp_ret);
+};
+
+pro remove_field_cstr(v[mut, bor]: heap::Vm, tid: int, name: str): non = {
+    var sid: int = heap::intern_str(v, name);
+    var _s: int = heap::table_raw_set(v, tid, value::Value::Str(sid), value::Value::Nil) || on(_e) { 0 };
+    return;
+};
+
+pro set_func_cb(v[mut, bor]: heap::Vm, tbl_id: int, name: str, tag: int, upvals: vec[value::Value]): non = {
+    var cid: int = heap::native_new(v, stdlib::NK_FUNC, tag, name, [mov]upvals);
+    var sid: int = heap::intern_str(v, name);
+    var _s: int = heap::table_raw_set(v, tbl_id, value::Value::Str(sid), value::Value::Native(cid)) || on(_e) { 0 };
+    return;
+};
+
+// Construct a sealed pure functional VM with `lib` installed and globals/string_mt frozen.
+pro[exp] new_functional_vm(): heap::Vm / str = {
+    var[mut] v: heap::Vm = heap::new_vm();
+    v.functional = true;
+    stdlib::load_pure_core([mut, bor]v);
+
+    var g: int = v.globals_table;
+    remove_field_cstr([mut, bor]v, g, "collectgarbage");
+    remove_field_cstr([mut, bor]v, g, "dofile");
+    remove_field_cstr([mut, bor]v, g, "loadfile");
+    remove_field_cstr([mut, bor]v, g, "print");
+
+    var math_v: value::Value = heap::table_raw_get_cstr([bor]v, g, "math");
+    when([bor]math_v) {
+        is(value::Value::Table(mtid)) {
+            var m_id: int = mtid;
+            remove_field_cstr([mut, bor]v, m_id, "random");
+            remove_field_cstr([mut, bor]v, m_id, "randomseed");
+        }
+        * { }
+    };
+    var str_v: value::Value = heap::table_raw_get_cstr([bor]v, g, "string");
+    when([bor]str_v) {
+        is(value::Value::Table(stid)) {
+            var s_id: int = stid;
+            remove_field_cstr([mut, bor]v, s_id, "dump");
+        }
+        * { }
+    };
+    var tbl_v: value::Value = heap::table_raw_get_cstr([bor]v, g, "table");
+    when([bor]tbl_v) {
+        is(value::Value::Table(ttid)) {
+            var t_id: int = ttid;
+            remove_field_cstr([mut, bor]v, t_id, "interceptall");
+        }
+        * { }
+    };
+
+    // Weak-key table tracking import names for lib.eval_modules.
+    var imp_names_tid: int = heap::table_new([mut, bor]v, 0, 8);
+    var imp_mt: int = heap::table_new([mut, bor]v, 0, 2);
+    var k_sid: int = heap::intern_str([mut, bor]v, "k");
+    var mode_sid: int = v.meta_str_ids[value::MM_MODE];
+    var _sm1: int = heap::table_raw_set([mut, bor]v, imp_mt, value::Value::Str(mode_sid), value::Value::Str(k_sid)) || on(_e) { 0 };
+    v.tables[imp_names_tid].metatable = imp_mt;
+    v.tables[imp_names_tid].weak_mode = heap::WEAK_K;
+    var reg_id: int = v.registry_table;
+    var reg_key: int = heap::intern_str([mut, bor]v, "_LUNA_IMPORT_NAMES");
+    var _sr: int = heap::table_raw_set([mut, bor]v, reg_id, value::Value::Str(reg_key), value::Value::Table(imp_names_tid)) || on(_e) { 0 };
+
+    // Install canonical next/pairs and text-only load.
+    var orig_pairs: value::Value = heap::table_raw_get_cstr([bor]v, g, "pairs");
+    var orig_load: value::Value = heap::table_raw_get_cstr([bor]v, g, "load");
+    var empty_uv: vec[value::Value] = {};
+    set_func_cb([mut, bor]v, g, "next", FUNC_NEXT, [mov]empty_uv);
+    var pairs_uv: vec[value::Value] = { orig_pairs };
+    set_func_cb([mut, bor]v, g, "pairs", FUNC_PAIRS, [mov]pairs_uv);
+    var load_uv: vec[value::Value] = { orig_load };
+    set_func_cb([mut, bor]v, g, "load", FUNC_LOAD, [mov]load_uv);
+
+    // Build private natives table passed as chunk argument to lib.lua.
+    var nat_tid: int = heap::table_new([mut, bor]v, 0, 8);
+    var u1: vec[value::Value] = {}; set_func_cb([mut, bor]v, nat_tid, "encode", FUNC_NATIVE_ENCODE, [mov]u1);
+    var u2: vec[value::Value] = {}; set_func_cb([mut, bor]v, nat_tid, "decode", FUNC_NATIVE_DECODE, [mov]u2);
+    var u3: vec[value::Value] = {}; set_func_cb([mut, bor]v, nat_tid, "freeze", FUNC_NATIVE_FREEZE, [mov]u3);
+    var u4: vec[value::Value] = {}; set_func_cb([mut, bor]v, nat_tid, "same_code", FUNC_NATIVE_SAME_CODE, [mov]u4);
+    var u5: vec[value::Value] = {}; set_func_cb([mut, bor]v, nat_tid, "captures", FUNC_NATIVE_CAPTURES, [mov]u5);
+    var u6: vec[value::Value] = {}; set_func_cb([mut, bor]v, nat_tid, "imported", FUNC_NATIVE_IMPORTED, [mov]u6);
+    var u7: vec[value::Value] = {}; set_func_cb([mut, bor]v, nat_tid, "caller", FUNC_NATIVE_CALLER, [mov]u7);
+
+    // Compile and evaluate embedded lib.lua, install as global `lib`, then freeze globals & string_mt.
+    var lib_src: vec[u8] = .str_bytes(functional_lib_lua());
+    var lib_env: int = environment_over([mut, bor]v, g);
+    var lib_cid: int = compiler::load_chunk([mut, bor]v, [bor]lib_src, "lib", "t", value::Value::Table(lib_env)) || on(err) {
+        report "failed to compile embedded lib.lua: " + err.msg;
+    };
+    var lib_args: vec[value::Value] = { value::Value::Table(nat_tid) };
+    var[mut] lib_err: bol = false;
+    var[mut] lib_emsg: str = "";
+    var empty_res: vec[value::Value] = {};
+    var lib_res: vec[value::Value] = vm::run_closure([mut, bor]v, lib_cid, [bor]lib_args, dispatch_functional) || on(err) {
+        lib_err = true;
+        lib_emsg = err.msg;
+        empty_res
+    };
+    if (lib_err) { report "failed to initialize embedded lib.lua: " + lib_emsg; };
+    if (.len(lib_res) == 0) { report "embedded lib.lua returned no value"; };
+    var lib_val: value::Value = lib_res[0];
+    when([bor]lib_val) {
+        is(value::Value::Table(ltid)) { v.func_lib_table = ltid; }
+        * { report "embedded lib.lua did not return a table"; }
+    };
+    var lib_sid: int = heap::intern_str([mut, bor]v, "lib");
+    var _sl: int = heap::table_raw_set([mut, bor]v, g, value::Value::Str(lib_sid), lib_val) || on(_e) { 0 };
+    heap::deep_freeze([mut, bor]v, value::Value::Table(g));
+    var smt: int = v.string_mt;
+    if (smt >= 0) {
+        heap::deep_freeze([mut, bor]v, value::Value::Table(smt));
+    };
+    heap::gc_collect([mut, bor]v);
+    v.mem_base_bytes = v.mem_bytes;
+    return v;
+};
+
+// Canonical DataStore description of an Api for content hashing.
+pro[exp] api_describe(a[bor]: Api): DataStore = {
+    var[mut] ds: DataStore = new_data_store();
+    var n: int = .len(a.entries);
+    var[mut] item_ids: vec[int] = {};
+    var[mut] item_canon: vec[vec[u8]] = {};
+    var[mut] i: int = 0;
+    while (i < n) {
+        var pid: int = data_add_str([mut, bor]ds, a.entries[i].path);
+        var[mut] kstr: str = "record";
+        var[mut] vid: int = -1;
+        if (a.entries[i].kind == AK_RECORD) {
+            kstr = "record";
+            vid = data_add_nil([mut, bor]ds);
+        } else if (a.entries[i].kind == AK_RETURNING) {
+            kstr = "returning";
+            var eroot: int = a.entries[i].data.root;
+            vid = data_clone_into([mut, bor]ds, [bor]a.entries[i].data, eroot);
+        } else {
+            kstr = "value";
+            var eroot: int = a.entries[i].data.root;
+            vid = data_clone_into([mut, bor]ds, [bor]a.entries[i].data, eroot);
+        };
+        var kid: int = data_add_str([mut, bor]ds, kstr);
+        var tuple_items: vec[int] = { pid, kid, vid };
+        var tid: int = data_add_list([mut, bor]ds, [mov]tuple_items);
+        var cb: vec[u8] = data_canonical([bor]ds, tid);
+        item_ids.push(tid);
+        item_canon.push([mov]cb);
+        i = i + 1;
+    };
+    // Sort entries by canonical bytes.
+    var[mut] s_i: int = 1;
+    while (s_i < n) {
+        var cur_id: int = item_ids[s_i];
+        var cur_cb: vec[u8] = item_canon[s_i];
+        var[mut] j: int = s_i - 1;
+        while (j >= 0 and value::bytes_cmp([bor]cur_cb, [bor]item_canon[j]) < 0) {
+            item_ids[j + 1] = item_ids[j];
+            item_canon[j + 1] = item_canon[j];
+            j = j - 1;
+        };
+        item_ids[j + 1] = cur_id;
+        item_canon[j + 1] = [mov]cur_cb;
+        s_i = s_i + 1;
+    };
+    ds.root = data_add_list([mut, bor]ds, [mov]item_ids);
+    return ds;
+};
+
+// Install a registration Api into a VM and return its frozen root table id.
+pro api_install(v[mut, bor]: heap::Vm, a[bor]: Api): int / DataErr = {
+    var root: int = heap::table_new(v, 0, 8);
+    var n: int = .len(a.entries);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var path: str = a.entries[i].path;
+        var parts: vec[str] = std::strn::split(path, ".");
+        var pn: int = .len(parts);
+        var[mut] cur: int = root;
+        var[mut] pi: int = 0;
+        while (pi < pn) {
+            var seg: str = parts[pi];
+            if (.len(seg) == 0) {
+                report make_data_err(path, "an API path cannot have an empty part");
+            };
+            var ksid: int = heap::intern_str(v, seg);
+            var kval: value::Value = value::Value::Str(ksid);
+            if (pi == pn - 1) {
+                var existing: value::Value = heap::table_raw_get([bor]v, cur, [bor]kval);
+                if (not value::is_nil([bor]existing)) {
+                    report make_data_err(path, "this API path is defined twice");
+                };
+                var[mut] leaf: value::Value = value::Value::Nil;
+                if (a.entries[i].kind == AK_RECORD) {
+                    var psid: int = heap::intern_str(v, path);
+                    var uv: vec[value::Value] = { value::Value::Str(psid) };
+                    var cbid: int = heap::native_new(v, stdlib::NK_FUNC, FUNC_AK_RECORD, path, [mov]uv);
+                    leaf = value::Value::Native(cbid);
+                } else if (a.entries[i].kind == AK_RETURNING) {
+                    var eroot: int = a.entries[i].data.root;
+                    var dv: value::Value = data_to_value(v, [bor]a.entries[i].data, eroot) || report;
+                    heap::deep_freeze(v, dv);
+                    var uv: vec[value::Value] = { dv };
+                    var cbid: int = heap::native_new(v, stdlib::NK_FUNC, FUNC_AK_RETURNING, path, [mov]uv);
+                    leaf = value::Value::Native(cbid);
+                } else {
+                    var eroot: int = a.entries[i].data.root;
+                    leaf = data_to_value(v, [bor]a.entries[i].data, eroot) || report;
+                };
+                var _set: int = heap::table_raw_set(v, cur, kval, leaf) || on(_e) { 0 };
+            } else {
+                var existing: value::Value = heap::table_raw_get([bor]v, cur, [bor]kval);
+                when([bor]existing) {
+                    is(value::Value::Table(nxt)) { cur = nxt; }
+                    is(value::Value::Nil) {
+                        var nxt: int = heap::table_new(v, 0, 4);
+                        var _set: int = heap::table_raw_set(v, cur, kval, value::Value::Table(nxt)) || on(_e) { 0 };
+                        cur = nxt;
+                    }
+                    * { report make_data_err(path, "this API path runs through a value"); }
+                };
+            };
+            pi = pi + 1;
+        };
+        i = i + 1;
+    };
+    heap::deep_freeze(v, value::Value::Table(root));
+    return root;
+};
+
+pro declarations_to_data(v[bor]: heap::Vm): DataStore / DataErr = {
+    var[mut] ds: DataStore = new_data_store();
+    var[mut] items: vec[int] = {};
+    var n: int = .len(v.func_declarations);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var dname: str = v.func_declarations[i].name;
+        var an: int = .len(v.func_declarations[i].args);
+        var[mut] arg_ids: vec[int] = {};
+        var[mut] j: int = 0;
+        while (j < an) {
+            var av: value::Value = v.func_declarations[i].args[j];
+            var[mut] sfail: bol = false;
+            var[mut] serr: DataErr = make_data_err("", "");
+            var empty_sub: DataStore = new_data_store();
+            var sub_ds: DataStore = data_from_value(v, [bor]av) || on(e) {
+                sfail = true;
+                var p: str = "declaration " + std::fmt::int_to_str(i + 1) + " (" + dname + ") argument " + std::fmt::int_to_str(j + 1) + e.path;
+                serr = make_data_err(p, e.message);
+                empty_sub
+            };
+            if (sfail) { report serr; };
+            var sub_r: int = sub_ds.root;
+            var cid: int = data_clone_into([mut, bor]ds, [bor]sub_ds, sub_r);
+            arg_ids.push(cid);
+            j = j + 1;
+        };
+        var args_nid: int = data_add_list([mut, bor]ds, [mov]arg_ids);
+        var k_args: int = data_add_str([mut, bor]ds, "args");
+        var k_name: int = data_add_str([mut, bor]ds, "name");
+        var v_name: int = data_add_str([mut, bor]ds, dname);
+        var[mut] mp: vec[DataPair] = {};
+        var p1: DataPair = { key = k_args, val = args_nid };
+        var p2: DataPair = { key = k_name, val = v_name };
+        mp.push([mov]p1);
+        mp.push([mov]p2);
+        var entry_nid: int = data_add_map([mut, bor]ds, [mov]mp, "") || report;
+        items.push(entry_nid);
+        i = i + 1;
+    };
+    ds.root = data_add_list([mut, bor]ds, [mov]items);
+    return ds;
+};
+
+pro map_files_to_sorted_vec(m[bor]: map[str, str]): vec[FileHashEntry] = {
+    var keys: vec[str] = m.keys();
+    var n: int = .len(keys);
+    var[mut] out: vec[FileHashEntry] = {};
+    var[mut] i: int = 0;
+    while (i < n) {
+        var k: str = keys[i];
+        var ent: FileHashEntry = { name = k, hash = m[k] };
+        out.push([mov]ent);
+        i = i + 1;
+    };
+    // Insertion sort by name byte order.
+    var[mut] si: int = 1;
+    while (si < n) {
+        var cur: FileHashEntry = out[si];
+        var kb: vec[u8] = .str_bytes(cur.name);
+        var[mut] j: int = si - 1;
+        while (j >= 0) {
+            var jb: vec[u8] = .str_bytes(out[j].name);
+            if (value::bytes_cmp([bor]kb, [bor]jb) < 0) {
+                out[j + 1] = out[j];
+                j = j - 1;
+            } else {
+                break;
+            };
+        };
+        out[j + 1] = [mov]cur;
+        si = si + 1;
+    };
+    return out;
+};
+
+pro add_file_hashes_map(ds[mut, bor]: DataStore, files[bor]: vec[FileHashEntry]): int / DataErr = {
+    var[mut] pairs: vec[DataPair] = {};
+    var n: int = .len(files);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var kid: int = data_add_str(ds, files[i].name);
+        var vid: int = data_add_str(ds, files[i].hash);
+        var dp: DataPair = { key = kid, val = vid };
+        pairs.push([mov]dp);
+        i = i + 1;
+    };
+    var mid: int = data_add_map(ds, [mov]pairs, "") || report;
+    return mid;
+};
+
+fun cache_entry_path(cache_dir: str, key: str): str = {
+    return std::path::join(cache_dir, key + ".luna");
+};
+
+pro try_load_cache(cache_dir: str, key: str, root_dir: str): opt[Evaluated] = {
+    var cpath: str = cache_entry_path(cache_dir, key);
+    if (not .file_exists(cpath)) { return nil; };
+    var raw: vec[u8] = .read_bytes(cpath);
+    if (std::os::failed() or .len(raw) == 0) { return nil; };
+    var[mut] failed: bol = false;
+    var empty_ds: DataStore = new_data_store();
+    var entry: DataStore = data_from_canonical([bor]raw) || on(_e) {
+        failed = true;
+        empty_ds
+    };
+    if (failed) { return nil; };
+    var ent_r: int = entry.root;
+    var imp_nid: int = data_get_field([bor]entry, ent_r, "imports");
+    if (imp_nid < 0 or entry.nodes[imp_nid].kind != DATA_MAP) { return nil; };
+    var in_cnt: int = .len(entry.nodes[imp_nid].pairs);
+    var[mut] i: int = 0;
+    while (i < in_cnt) {
+        var kid: int = entry.nodes[imp_nid].pairs[i].key;
+        var vid: int = entry.nodes[imp_nid].pairs[i].val;
+        var n_opt: opt[str] = data_as_utf8([bor]entry, kid);
+        var h_opt: opt[str] = data_as_utf8([bor]entry, vid);
+        var[mut] nm: str = "";
+        var[mut] expected_h: str = "";
+        when(n_opt) { on(s) { nm = s; } * { return nil; } };
+        when(h_opt) { on(s) { expected_h = s; } * { return nil; } };
+        var[mut] actual_h: str = "";
+        if (std::strn::ends_with(nm, "/")) {
+            var dnm: str = .str_sub(nm, 0, .len(nm) - 1);
+            var[mut] lfail: bol = false;
+            var lds: DataStore = read_dir_listing(root_dir, dnm) || on(_e) {
+                lfail = true;
+                new_data_store()
+            };
+            if (lfail) { return nil; };
+            var lds_r: int = lds.root;
+            var lcanon: vec[u8] = data_canonical([bor]lds, lds_r);
+            actual_h = content_hash_bytes([bor]lcanon);
+        } else {
+            var[mut] rfail: bol = false;
+            var rpath: str = resolve_in_root(root_dir, nm) || on(_e) { rfail = true; "" };
+            if (rfail or .is_dir(rpath) or not .file_exists(rpath)) { return nil; };
+            var fbytes: vec[u8] = .read_bytes(rpath);
+            if (std::os::failed()) { return nil; };
+            actual_h = content_hash_bytes([bor]fbytes);
+        };
+        if (actual_h != expected_h) { return nil; };
+        i = i + 1;
+    };
+
+    var files_nid: int = data_get_field([bor]entry, ent_r, "files");
+    var val_nid: int = data_get_field([bor]entry, ent_r, "value");
+    var decl_nid: int = data_get_field([bor]entry, ent_r, "declarations");
+    var ih_nid: int = data_get_field([bor]entry, ent_r, "input_hash");
+    var oh_nid: int = data_get_field([bor]entry, ent_r, "output_hash");
+    if (files_nid < 0 or val_nid < 0 or decl_nid < 0 or ih_nid < 0 or oh_nid < 0) { return nil; };
+    if (entry.nodes[files_nid].kind != DATA_MAP) { return nil; };
+
+    var[mut] files_out: vec[FileHashEntry] = {};
+    var fn_cnt: int = .len(entry.nodes[files_nid].pairs);
+    i = 0;
+    while (i < fn_cnt) {
+        var fkid: int = entry.nodes[files_nid].pairs[i].key;
+        var fvid: int = entry.nodes[files_nid].pairs[i].val;
+        var fn_opt: opt[str] = data_as_utf8([bor]entry, fkid);
+        var fh_opt: opt[str] = data_as_utf8([bor]entry, fvid);
+        var[mut] fns: str = "";
+        var[mut] fhs: str = "";
+        when(fn_opt) { on(s) { fns = s; } * { return nil; } };
+        when(fh_opt) { on(s) { fhs = s; } * { return nil; } };
+        var fe: FileHashEntry = { name = fns, hash = fhs };
+        files_out.push([mov]fe);
+        i = i + 1;
+    };
+    var ih_opt: opt[str] = data_as_utf8([bor]entry, ih_nid);
+    var oh_opt: opt[str] = data_as_utf8([bor]entry, oh_nid);
+    var[mut] ih_s: str = "";
+    var[mut] oh_s: str = "";
+    when(ih_opt) { on(s) { ih_s = s; } * { return nil; } };
+    when(oh_opt) { on(s) { oh_s = s; } * { return nil; } };
+
+    var[mut] val_ds: DataStore = new_data_store();
+    val_ds.root = data_clone_into([mut, bor]val_ds, [bor]entry, val_nid);
+    var[mut] decl_ds: DataStore = new_data_store();
+    decl_ds.root = data_clone_into([mut, bor]decl_ds, [bor]entry, decl_nid);
+
+    var ev: Evaluated = {
+        value = [mov]val_ds,
+        declarations = [mov]decl_ds,
+        files = [mov]files_out,
+        input_hash = ih_s,
+        output_hash = oh_s,
+        cached = true,
+    };
+    return ev;
+};
+
+pro store_cache(cache_dir: str, key: str, imports[bor]: vec[FileHashEntry], ev[bor]: Evaluated): non = {
+    var[mut] ds: DataStore = new_data_store();
+    var k_decl: int = data_add_str([mut, bor]ds, "declarations");
+    var ev_dr: int = ev.declarations.root;
+    var v_decl: int = data_clone_into([mut, bor]ds, [bor]ev.declarations, ev_dr);
+    var k_files: int = data_add_str([mut, bor]ds, "files");
+    var v_files: int = add_file_hashes_map([mut, bor]ds, [bor]ev.files) || on(_e) { return; };
+    var k_imp: int = data_add_str([mut, bor]ds, "imports");
+    var v_imp: int = add_file_hashes_map([mut, bor]ds, imports) || on(_e) { return; };
+    var k_ih: int = data_add_str([mut, bor]ds, "input_hash");
+    var v_ih: int = data_add_str([mut, bor]ds, ev.input_hash);
+    var k_oh: int = data_add_str([mut, bor]ds, "output_hash");
+    var v_oh: int = data_add_str([mut, bor]ds, ev.output_hash);
+    var k_val: int = data_add_str([mut, bor]ds, "value");
+    var ev_vr: int = ev.value.root;
+    var v_val: int = data_clone_into([mut, bor]ds, [bor]ev.value, ev_vr);
+    var[mut] mp: vec[DataPair] = {};
+    var p1: DataPair = { key = k_decl, val = v_decl }; mp.push([mov]p1);
+    var p2: DataPair = { key = k_files, val = v_files }; mp.push([mov]p2);
+    var p3: DataPair = { key = k_imp, val = v_imp }; mp.push([mov]p3);
+    var p4: DataPair = { key = k_ih, val = v_ih }; mp.push([mov]p4);
+    var p5: DataPair = { key = k_oh, val = v_oh }; mp.push([mov]p5);
+    var p6: DataPair = { key = k_val, val = v_val }; mp.push([mov]p6);
+    var root: int = data_add_map([mut, bor]ds, [mov]mp, "") || on(_e) { return; };
+    var bytes: vec[u8] = data_canonical([bor]ds, root);
+    if (.make_dir(cache_dir) != 0) { return; };
+    var cpath: str = cache_entry_path(cache_dir, key);
+    var tmp: str = .temp_file_in(cache_dir, ".luna-cache-");
+    if (.len(tmp) == 0) { return; };
+    if (.write_bytes(tmp, [bor]bytes) != 0 or .rename_file(tmp, cpath) != 0) {
+        var _rm: int = .remove_file(tmp);
+    };
+    return;
+};
+
+// Evaluate a configuration file end to end in a pure functional VM.
+pro[exp] evaluate(file_path: str, opts[bor]: EvalOptions): Evaluated / str = {
+    var canon_file: str = std::fs::resolve(file_path);
+    if (.len(canon_file) == 0) {
+        report file_path + ": " + std::os::error();
+    };
+    var[mut] root_dir: str = "";
+    if (opts.has_root) {
+        root_dir = std::fs::resolve(opts.root_dir);
+        if (.len(root_dir) == 0) {
+            report opts.root_dir + ": " + std::os::error();
+        };
+    } else {
+        root_dir = std::path::parent(canon_file);
+        if (.len(root_dir) == 0) { root_dir = "/"; };
+    };
+    var[mut] name: str = std::path::file_name(canon_file);
+    var[mut] root_prefix: str = root_dir + "/";
+    if (std::strn::ends_with(root_dir, "/")) { root_prefix = root_dir; };
+    if (std::strn::starts_with(canon_file, root_prefix)) {
+        name = .str_sub(canon_file, .len(root_prefix), .len(canon_file) - .len(root_prefix));
+    };
+    if (.len(name) == 0) { name = "config"; };
+
+    if (.is_dir(canon_file)) {
+        report canon_file + ": Is a directory";
+    };
+    var efh: int = std::fs::open_read(canon_file);
+    if (efh < 0) {
+        report canon_file + ": " + std::os::error();
+    };
+    std::fs::close(efh);
+    var source: vec[u8] = .read_bytes(canon_file);
+    if (std::os::failed()) {
+        report canon_file + ": " + std::os::error();
+    };
+    var source_hash: str = content_hash_bytes([bor]source);
+
+    var[mut] schema_source: vec[u8] = {};
+    var[mut] schema_hash: str = "";
+    if (opts.has_schema) {
+        var sfh: int = std::fs::open_read(opts.schema_path);
+        if (sfh < 0) {
+            report opts.schema_path + ": " + std::os::error();
+        };
+        std::fs::close(sfh);
+        if (.is_dir(opts.schema_path)) {
+            report opts.schema_path + ": Is a directory";
+        };
+        schema_source = .read_bytes(opts.schema_path);
+        if (std::os::failed()) {
+            report opts.schema_path + ": " + std::os::error();
+        };
+        schema_hash = content_hash_bytes([bor]schema_source);
+    };
+
+    // Build cache key matching onix/luna.
+    var[mut] kds: DataStore = new_data_store();
+    var k_fmt: int = data_add_str([mut, bor]kds, FUNC_FORMAT);
+    var k_ver: int = data_add_str([mut, bor]kds, FUNC_VERSION);
+    var k_nm: int = data_add_str([mut, bor]kds, name);
+    var k_sh: int = data_add_str([mut, bor]kds, source_hash);
+    var inp_r: int = opts.inputs.root;
+    var k_inp: int = data_clone_into([mut, bor]kds, [bor]opts.inputs, inp_r);
+    var[mut] k_api: int = data_add_nil([mut, bor]kds);
+    if (opts.has_api) {
+        var api_ds: DataStore = api_describe([bor]opts.api);
+        var an_id: int = data_add_str([mut, bor]kds, opts.api_name);
+        var api_r: int = api_ds.root;
+        var ad_id: int = data_clone_into([mut, bor]kds, [bor]api_ds, api_r);
+        var al: vec[int] = { an_id, ad_id };
+        k_api = data_add_list([mut, bor]kds, [mov]al);
+    };
+    var[mut] k_sch: int = data_add_nil([mut, bor]kds);
+    if (opts.has_schema) {
+        k_sch = data_add_str([mut, bor]kds, schema_hash);
+    };
+    var klist: vec[int] = { k_fmt, k_ver, k_nm, k_sh, k_inp, k_api, k_sch };
+    var kroot: int = data_add_list([mut, bor]kds, [mov]klist);
+    var kcanon: vec[u8] = data_canonical([bor]kds, kroot);
+    var cache_key: str = content_hash_bytes([bor]kcanon);
+
+    if (opts.has_cache) {
+        var hit_opt: opt[Evaluated] = try_load_cache(opts.cache_dir, cache_key, root_dir);
+        when(hit_opt) {
+            on(hit) { return hit; }
+            * { var _miss: int = 0; }
+        };
+    };
+
+    var[mut] v: heap::Vm = new_functional_vm() || report;
+    v.func_root = root_dir;
+    v.fuel_enabled = true;
+    v.fuel_limit = opts.fuel;
+    v.fuel_remaining = opts.fuel;
+    if (opts.has_memory) {
+        if (opts.memory_limit > 0) {
+            v.memory_limit = opts.memory_limit;
+        } else {
+            v.memory_limit = 1;
+        };
+    };
+
+    // Build shared scope: inputs, read_file, read_dir, optional API, import, __index = _G.
+    var scope_tid: int = heap::table_new([mut, bor]v, 0, 8);
+    var inputs_val: value::Value = data_to_value([mut, bor]v, [bor]opts.inputs, inp_r) || on(e) {
+        report format_data_err([bor]e);
+    };
+    heap::deep_freeze([mut, bor]v, inputs_val);
+    var inp_sid: int = heap::intern_str([mut, bor]v, "inputs");
+    var _si: int = heap::table_raw_set([mut, bor]v, scope_tid, value::Value::Str(inp_sid), inputs_val) || on(_e) { 0 };
+    var rf_uv: vec[value::Value] = {}; set_func_cb([mut, bor]v, scope_tid, "read_file", FUNC_READ_FILE, [mov]rf_uv);
+    var rd_uv: vec[value::Value] = {}; set_func_cb([mut, bor]v, scope_tid, "read_dir", FUNC_READ_DIR, [mov]rd_uv);
+    if (opts.has_api) {
+        var api_tid: int = api_install([mut, bor]v, [bor]opts.api) || on(e) {
+            report format_data_err([bor]e);
+        };
+        var asid: int = heap::intern_str([mut, bor]v, opts.api_name);
+        var _sa: int = heap::table_raw_set([mut, bor]v, scope_tid, value::Value::Str(asid), value::Value::Table(api_tid)) || on(_e) { 0 };
+    };
+    var imp_uv: vec[value::Value] = { value::Value::Table(scope_tid) };
+    set_func_cb([mut, bor]v, scope_tid, "import", FUNC_IMPORT, [mov]imp_uv);
+    var smt_id: int = heap::table_new([mut, bor]v, 0, 2);
+    var g_tid: int = v.globals_table;
+    var idx_sid: int = v.meta_str_ids[value::MM_INDEX];
+    var _sm: int = heap::table_raw_set([mut, bor]v, smt_id, value::Value::Str(idx_sid), value::Value::Table(g_tid)) || on(_e) { 0 };
+    v.tables[scope_tid].metatable = smt_id;
+    heap::deep_freeze([mut, bor]v, value::Value::Table(scope_tid));
+
+    // Root scope and inputs so GC preserves them across chunk execution.
+    v.gc_roots.push(value::Value::Table(scope_tid));
+    v.gc_roots.push(inputs_val);
+
+    var root_env: int = environment_over([mut, bor]v, scope_tid);
+    var root_cid: int = compiler::load_chunk([mut, bor]v, [bor]source, "=" + name, "t", value::Value::Table(root_env)) || on(err) {
+        var[mut] emsg: str = err.msg;
+        if (err.line > 0 and std::strn::find(emsg, "line ") != 0) {
+            emsg = "line " + std::fmt::int_to_str(err.line) + ": " + emsg;
+        };
+        report emsg;
+    };
+    var empty_args: vec[value::Value] = {};
+    var[mut] failed: bol = false;
+    var[mut] ferr: str = "";
+    var empty_v: vec[value::Value] = {};
+    var res1: vec[value::Value] = vm::run_closure([mut, bor]v, root_cid, [bor]empty_args, dispatch_functional) || on(err) {
+        failed = true;
+        ferr = err.msg;
+        empty_v
+    };
+    if (failed) { report ferr; };
+
+    var[mut] result_val: value::Value = value::Value::Nil;
+    if (.len(res1) > 0) { result_val = res1[0]; };
+
+    // If the root chunk returned a function, call it with `inputs`.
+    var[mut] is_fn: bol = false;
+    when([bor]result_val) {
+        is(value::Value::Closure(_)) { is_fn = true; }
+        is(value::Value::Native(_)) { is_fn = true; }
+        * { }
+    };
+    if (is_fn) {
+        var call_args: vec[value::Value] = { inputs_val };
+        var res2: vec[value::Value] = vm::run_callable([mut, bor]v, result_val, [bor]call_args, dispatch_functional) || on(err) {
+            failed = true;
+            ferr = err.msg;
+            empty_v
+        };
+        if (failed) { report ferr; };
+        if (.len(res2) > 0) { result_val = res2[0]; } else { result_val = value::Value::Nil; };
+    };
+
+    // Optional schema check via lib.check(value, schema, "config").
+    if (opts.has_schema) {
+        v.gc_roots.push(result_val);
+        var sch_env: int = environment_over([mut, bor]v, scope_tid);
+        var sch_chunk: str = "=schema:" + opts.schema_path;
+        var sch_cid: int = compiler::load_chunk([mut, bor]v, [bor]schema_source, sch_chunk, "t", value::Value::Table(sch_env)) || on(err) {
+            var[mut] emsg: str = err.msg;
+            if (err.line > 0 and std::strn::find(emsg, "line ") != 0) {
+                emsg = "line " + std::fmt::int_to_str(err.line) + ": " + emsg;
+            };
+            report emsg;
+        };
+        var sres: vec[value::Value] = vm::run_closure([mut, bor]v, sch_cid, [bor]empty_args, dispatch_functional) || on(err) {
+            failed = true;
+            ferr = err.msg;
+            empty_v
+        };
+        if (failed) { report ferr; };
+        var[mut] schema_val: value::Value = value::Value::Nil;
+        if (.len(sres) > 0) { schema_val = sres[0]; };
+        var lib_tid: int = v.func_lib_table;
+        var check_fn: value::Value = heap::table_raw_get_cstr([bor]v, lib_tid, "check");
+        var cfg_sid: int = heap::intern_str([mut, bor]v, "config");
+        var check_args: vec[value::Value] = { result_val, schema_val, value::Value::Str(cfg_sid) };
+        var cres: vec[value::Value] = vm::run_callable([mut, bor]v, check_fn, [bor]check_args, dispatch_functional) || on(err) {
+            failed = true;
+            ferr = err.msg;
+            empty_v
+        };
+        if (failed) { report ferr; };
+        if (.len(cres) > 0) { result_val = cres[0]; } else { result_val = value::Value::Nil; };
+    };
+
+    heap::deep_freeze([mut, bor]v, result_val);
+    var[mut] vfail: bol = false;
+    var[mut] verr: str = "";
+    var empty_vds: DataStore = new_data_store();
+    var val_ds: DataStore = data_from_value([bor]v, [bor]result_val) || on(e) {
+        vfail = true;
+        verr = "value" + e.path + ": " + e.message;
+        empty_vds
+    };
+    if (vfail) { report verr; };
+    var[mut] dfail: bol = false;
+    var[mut] derr: str = "";
+    var empty_dds: DataStore = new_data_store();
+    var decl_ds: DataStore = declarations_to_data([bor]v) || on(e) {
+        dfail = true;
+        derr = format_data_err([bor]e);
+        empty_dds
+    };
+    if (dfail) { report derr; };
+
+    // Output hash = sha256(canonical({ declarations = ..., value = ... })).
+    var[mut] ods: DataStore = new_data_store();
+    var decl_r: int = decl_ds.root;
+    var val_r: int = val_ds.root;
+    var ok_d: int = data_add_str([mut, bor]ods, "declarations");
+    var ov_d: int = data_clone_into([mut, bor]ods, [bor]decl_ds, decl_r);
+    var ok_v: int = data_add_str([mut, bor]ods, "value");
+    var ov_v: int = data_clone_into([mut, bor]ods, [bor]val_ds, val_r);
+    var[mut] opairs: vec[DataPair] = {};
+    var op1: DataPair = { key = ok_d, val = ov_d }; opairs.push([mov]op1);
+    var op2: DataPair = { key = ok_v, val = ov_v }; opairs.push([mov]op2);
+    var oroot: int = data_add_map([mut, bor]ods, [mov]opairs, "") || on(e) {
+        report format_data_err([bor]e);
+    };
+    var ocanon: vec[u8] = data_canonical([bor]ods, oroot);
+    var output_hash: str = content_hash_bytes([bor]ocanon);
+
+    // Collect tracked imports and full files map.
+    var imports_vec: vec[FileHashEntry] = map_files_to_sorted_vec([bor]v.func_files);
+    v.func_files.insert(name, source_hash);
+    if (opts.has_schema) {
+        v.func_files.insert("schema:" + opts.schema_path, schema_hash);
+    };
+    var files_vec: vec[FileHashEntry] = map_files_to_sorted_vec([bor]v.func_files);
+
+    // Input hash = sha256(canonical([FORMAT, VERSION, name, files, inputs, api])).
+    var[mut] ids: DataStore = new_data_store();
+    var i_fmt: int = data_add_str([mut, bor]ids, FUNC_FORMAT);
+    var i_ver: int = data_add_str([mut, bor]ids, FUNC_VERSION);
+    var i_nm: int = data_add_str([mut, bor]ids, name);
+    var i_fl: int = add_file_hashes_map([mut, bor]ids, [bor]files_vec) || on(e) {
+        report format_data_err([bor]e);
+    };
+    var i_inp: int = data_clone_into([mut, bor]ids, [bor]opts.inputs, inp_r);
+    var[mut] i_api: int = data_add_nil([mut, bor]ids);
+    if (opts.has_api) {
+        var api_ds2: DataStore = api_describe([bor]opts.api);
+        var an_id2: int = data_add_str([mut, bor]ids, opts.api_name);
+        var api_r2: int = api_ds2.root;
+        var ad_id2: int = data_clone_into([mut, bor]ids, [bor]api_ds2, api_r2);
+        var al2: vec[int] = { an_id2, ad_id2 };
+        i_api = data_add_list([mut, bor]ids, [mov]al2);
+    };
+    var ilist: vec[int] = { i_fmt, i_ver, i_nm, i_fl, i_inp, i_api };
+    var iroot: int = data_add_list([mut, bor]ids, [mov]ilist);
+    var icanon: vec[u8] = data_canonical([bor]ids, iroot);
+    var input_hash: str = content_hash_bytes([bor]icanon);
+
+    var ev: Evaluated = {
+        value = [mov]val_ds,
+        declarations = [mov]decl_ds,
+        files = [mov]files_vec,
+        input_hash = input_hash,
+        output_hash = output_hash,
+        cached = false,
+    };
+
+    if (opts.has_cache) {
+        store_cache(opts.cache_dir, cache_key, [bor]imports_vec, [bor]ev);
+    };
+    return ev;
+};

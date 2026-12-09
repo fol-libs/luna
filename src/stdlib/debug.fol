@@ -1,0 +1,578 @@
+// Lua 5.4 debug standard library.
+
+con DBG_GETHOOK: int = 1;
+con DBG_SETHOOK: int = 2;
+con DBG_GETINFO: int = 3;
+con DBG_GETLOCAL: int = 4;
+con DBG_SETLOCAL: int = 5;
+con DBG_GETMETATABLE: int = 6;
+con DBG_SETMETATABLE: int = 7;
+con DBG_GETREGISTRY: int = 8;
+con DBG_GETUPVALUE: int = 9;
+con DBG_SETUPVALUE: int = 10;
+con DBG_GETUSERVALUE: int = 11;
+con DBG_SETUSERVALUE: int = 12;
+con DBG_TRACEBACK: int = 13;
+con DBG_UPVALUEID: int = 14;
+con DBG_UPVALUEJOIN: int = 15;
+
+pro[exp] load_debug(v[mut, bor]: heap::Vm): non = {
+    var dt: int = heap::table_new(v, 0, 20);
+    heap::register_native(v, dt, "gethook", NK_DEBUG, DBG_GETHOOK);
+    heap::register_native(v, dt, "sethook", NK_DEBUG, DBG_SETHOOK);
+    heap::register_native(v, dt, "getinfo", NK_DEBUG, DBG_GETINFO);
+    heap::register_native(v, dt, "getlocal", NK_DEBUG, DBG_GETLOCAL);
+    heap::register_native(v, dt, "setlocal", NK_DEBUG, DBG_SETLOCAL);
+    heap::register_native(v, dt, "getmetatable", NK_DEBUG, DBG_GETMETATABLE);
+    heap::register_native(v, dt, "setmetatable", NK_DEBUG, DBG_SETMETATABLE);
+    heap::register_native(v, dt, "getregistry", NK_DEBUG, DBG_GETREGISTRY);
+    heap::register_native(v, dt, "getupvalue", NK_DEBUG, DBG_GETUPVALUE);
+    heap::register_native(v, dt, "setupvalue", NK_DEBUG, DBG_SETUPVALUE);
+    heap::register_native(v, dt, "getuservalue", NK_DEBUG, DBG_GETUSERVALUE);
+    heap::register_native(v, dt, "setuservalue", NK_DEBUG, DBG_SETUSERVALUE);
+    heap::register_native(v, dt, "traceback", NK_DEBUG, DBG_TRACEBACK);
+    heap::register_native(v, dt, "upvalueid", NK_DEBUG, DBG_UPVALUEID);
+    heap::register_native(v, dt, "upvaluejoin", NK_DEBUG, DBG_UPVALUEJOIN);
+    heap::set_global_str(v, "debug", value::Value::Table(dt));
+    return;
+};
+
+// Locate the frame index on thread `target_tid` corresponding to 0-based Lua call level.
+fun dbg_find_frame(v[bor]: heap::Vm, target_tid: int, level: int): int = {
+    if (level < 0) { return -1; };
+    var flen: int = .len(v.threads[target_tid].frames);
+    var[mut] cur: int = 0;
+    var[mut] i: int = flen - 1;
+    while (i >= 0) {
+        var fk: int = v.threads[target_tid].frames[i].kind;
+        if (fk == heap::FRAME_LUA or fk == heap::FRAME_NATIVE) {
+            if (cur == level) { return i; };
+            cur = cur + 1;
+        };
+        i = i - 1;
+    };
+    return -1;
+};
+
+fun dbg_find_local_reg(v[bor]: heap::Vm, pid: int, pc: int, local_idx: int): vec[int] = {
+    // Returns { found(0/1), reg, dl_idx } for 1-based local_idx active at pc.
+    var dlen: int = .len(v.protos[pid].debug_locals);
+    var[mut] active_count: int = 0;
+    var[mut] i: int = 0;
+    while (i < dlen) {
+        var spc: int = v.protos[pid].debug_locals[i].start_pc;
+        var epc: int = v.protos[pid].debug_locals[i].end_pc;
+        if (pc >= spc and pc < epc) {
+            active_count = active_count + 1;
+            if (active_count == local_idx) {
+                return { 1, v.protos[pid].debug_locals[i].reg, i };
+            };
+        };
+        i = i + 1;
+    };
+    return { 0, -1, -1 };
+};
+
+pro dbg_fill_info(v[mut, bor]: heap::Vm, info_tid: int, is_lua: bol, cid: int, nid: int, cur_line: int, is_tail: bol, what: str): non = {
+    var has_S: bol = std::strn::find(what, "S") >= 0;
+    var has_l: bol = std::strn::find(what, "l") >= 0;
+    var has_u: bol = std::strn::find(what, "u") >= 0;
+    var has_n: bol = std::strn::find(what, "n") >= 0;
+    var has_t: bol = std::strn::find(what, "t") >= 0;
+    var has_f: bol = std::strn::find(what, "f") >= 0;
+    var has_lines_tbl: bol = std::strn::find(what, "L") >= 0;
+
+    if (is_lua) {
+        var pid: int = v.closures[cid].proto_id;
+        if (has_S) {
+            var src: str = v.protos[pid].source;
+            var ssrc: str = vm::format_short_src(src);
+            var ld: int = v.protos[pid].line_defined;
+            var lld: int = v.protos[pid].last_line_defined;
+            var w_str: str = "Lua";
+            if (ld == 0) { w_str = "main"; };
+            var s_sid: int = heap::intern_str(v, src);
+            var ss_sid: int = heap::intern_str(v, ssrc);
+            var w_sid: int = heap::intern_str(v, w_str);
+            heap::set_field_str(v, info_tid, "source", value::Value::Str(s_sid));
+            heap::set_field_str(v, info_tid, "short_src", value::Value::Str(ss_sid));
+            heap::set_field_str(v, info_tid, "linedefined", value::Value::Int(ld));
+            heap::set_field_str(v, info_tid, "lastlinedefined", value::Value::Int(lld));
+            heap::set_field_str(v, info_tid, "what", value::Value::Str(w_sid));
+        };
+        if (has_l) {
+            heap::set_field_str(v, info_tid, "currentline", value::Value::Int(cur_line));
+        };
+        if (has_u) {
+            var nups: int = .len(v.protos[pid].upvalues);
+            var nparams: int = v.protos[pid].num_params;
+            var isva: bol = v.protos[pid].is_vararg;
+            heap::set_field_str(v, info_tid, "nups", value::Value::Int(nups));
+            heap::set_field_str(v, info_tid, "nparams", value::Value::Int(nparams));
+            heap::set_field_str(v, info_tid, "isvararg", value::Value::Bool(isva));
+        };
+        if (has_n) {
+            var esid: int = heap::intern_str(v, "");
+            heap::set_field_str(v, info_tid, "name", value::Value::Nil);
+            heap::set_field_str(v, info_tid, "namewhat", value::Value::Str(esid));
+        };
+        if (has_t) {
+            heap::set_field_str(v, info_tid, "istailcall", value::Value::Bool(is_tail));
+        };
+        if (has_f) {
+            heap::set_field_str(v, info_tid, "func", value::Value::Closure(cid));
+        };
+        if (has_lines_tbl) {
+            var lt: int = heap::table_new(v, 0, 16);
+            var nlines: int = .len(v.protos[pid].lines);
+            var[mut] li: int = 0;
+            while (li < nlines) {
+                var ln: int = v.protos[pid].lines[li];
+                if (ln > 0) {
+                    var _s: int = heap::table_raw_set(v, lt, value::Value::Int(ln), value::Value::Bool(true)) || on(_) { 0 };
+                };
+                li = li + 1;
+            };
+            heap::set_field_str(v, info_tid, "activelines", value::Value::Table(lt));
+        };
+    } else {
+        if (has_S) {
+            var c_sid: int = heap::intern_str(v, "=[C]");
+            var cs_sid: int = heap::intern_str(v, "[C]");
+            var w_sid: int = heap::intern_str(v, "C");
+            heap::set_field_str(v, info_tid, "source", value::Value::Str(c_sid));
+            heap::set_field_str(v, info_tid, "short_src", value::Value::Str(cs_sid));
+            heap::set_field_str(v, info_tid, "linedefined", value::Value::Int(-1));
+            heap::set_field_str(v, info_tid, "lastlinedefined", value::Value::Int(-1));
+            heap::set_field_str(v, info_tid, "what", value::Value::Str(w_sid));
+        };
+        if (has_l) {
+            heap::set_field_str(v, info_tid, "currentline", value::Value::Int(-1));
+        };
+        if (has_u) {
+            var nups: int = .len(v.callbacks[nid].upvalues);
+            heap::set_field_str(v, info_tid, "nups", value::Value::Int(nups));
+            heap::set_field_str(v, info_tid, "nparams", value::Value::Int(0));
+            heap::set_field_str(v, info_tid, "isvararg", value::Value::Bool(true));
+        };
+        if (has_n) {
+            var cname: str = v.callbacks[nid].name;
+            var nm_sid: int = heap::intern_str(v, cname);
+            var nw_sid: int = heap::intern_str(v, "");
+            heap::set_field_str(v, info_tid, "name", value::Value::Str(nm_sid));
+            heap::set_field_str(v, info_tid, "namewhat", value::Value::Str(nw_sid));
+        };
+        if (has_t) {
+            heap::set_field_str(v, info_tid, "istailcall", value::Value::Bool(is_tail));
+        };
+        if (has_f) {
+            heap::set_field_str(v, info_tid, "func", value::Value::Native(nid));
+        };
+    };
+    return;
+};
+
+pro call_debug(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    tag: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+): vm::NativeOutcome = {
+    when(tag) {
+        case(DBG_GETREGISTRY) {
+            var reg_id: int = v.registry_table;
+            return ret_one(v, tid, ret_dest, value::Value::Table(reg_id));
+        }
+        case(DBG_GETMETATABLE) {
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            when([bor]av) {
+                is(value::Value::Table(tbl_id)) {
+                    var mt: int = v.tables[tbl_id].metatable;
+                    if (mt < 0) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+                    return ret_one(v, tid, ret_dest, value::Value::Table(mt));
+                }
+                is(value::Value::Str(_)) {
+                    var smt: int = v.string_mt;
+                    return ret_one(v, tid, ret_dest, value::Value::Table(smt));
+                }
+                is(value::Value::UserData(uid)) {
+                    var mt: int = v.userdata[uid].metatable;
+                    if (mt < 0) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+                    return ret_one(v, tid, ret_dest, value::Value::Table(mt));
+                }
+                * { return ret_one(v, tid, ret_dest, value::Value::Nil); }
+            };
+        }
+        case(DBG_SETMETATABLE) {
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var mt_v: value::Value = arg_at([bor]v, tid, base, argc, 1);
+            var[mut] mt_id: int = -1;
+            when([bor]mt_v) {
+                is(value::Value::Nil) { mt_id = -1; }
+                is(value::Value::Table(id)) { mt_id = id; }
+                * { return ret_err("bad argument #2 to 'setmetatable' (nil or table expected)"); }
+            };
+            when([bor]av) {
+                is(value::Value::Table(tbl_id)) {
+                    var _s: int = heap::table_set_metatable(v, tbl_id, mt_id) || on(e) { return ret_err(e); };
+                    return ret_one(v, tid, ret_dest, av);
+                }
+                is(value::Value::UserData(uid)) {
+                    v.userdata[uid].metatable = mt_id;
+                    return ret_one(v, tid, ret_dest, av);
+                }
+                * { return ret_one(v, tid, ret_dest, av); }
+            };
+        }
+        case(DBG_GETHOOK) {
+            var[mut] mask: str = "";
+            if (v.hook_line) { mask = mask + "l"; };
+            var hfunc: value::Value = v.hook_func;
+            var hcnt: int = v.hook_count;
+            var msid: int = heap::intern_str(v, mask);
+            var rvals: vec[value::Value] = { hfunc, value::Value::Str(msid), value::Value::Int(hcnt) };
+            return ret_vals(v, tid, ret_dest, [bor]rvals);
+        }
+        case(DBG_SETHOOK) {
+            var[mut] arg_off: int = 0;
+            if (argc >= 1) {
+                when([bor]v.threads[tid].stack[base]) {
+                    is(value::Value::Thread(_)) { arg_off = 1; }
+                    * {}
+                };
+            };
+            var fn_v: value::Value = arg_at([bor]v, tid, base, argc, arg_off);
+            if (value::is_nil([bor]fn_v)) {
+                v.hook_func = value::Value::Nil;
+                v.hook_line = false;
+                v.hook_count = 0;
+                v.hook_countdown = 0;
+                return ret_none();
+            };
+            var mask: str = check_str_arg(v, tid, base, argc, arg_off + 1, "sethook") || on(e) { return ret_err(e); };
+            var cnt: int = opt_int_arg([bor]v, tid, base, argc, arg_off + 2, 0, "sethook") || on(e) { return ret_err(e); };
+            var[mut] line_on: bol = false;
+            var[mut] mi: int = 0;
+            while (mi < .len(mask)) {
+                var ch: int = std::strn::byte_at(mask, mi);
+                if (ch == 108) { line_on = true; }
+                else if (ch == 99 or ch == 114) {
+                    return ret_err("call/return debug hooks ('c'/'r') are not supported");
+                };
+                mi = mi + 1;
+            };
+            if (not line_on and cnt <= 0) {
+                return ret_err("invalid or empty debug hook mask");
+            } else {
+                v.hook_func = fn_v;
+                v.hook_line = line_on;
+                v.hook_count = cnt;
+                v.hook_countdown = cnt;
+                v.hook_last_depth = -1;
+                v.hook_last_line = -1;
+            };
+            return ret_none();
+        }
+        case(DBG_GETINFO) {
+            var[mut] target_tid: int = tid;
+            var[mut] off: int = 0;
+            if (argc >= 1) {
+                when([bor]v.threads[tid].stack[base]) {
+                    is(value::Value::Thread(t)) { target_tid = t; off = 1; }
+                    * {}
+                };
+            };
+            var f_arg: value::Value = arg_at([bor]v, tid, base, argc, off);
+            var[mut] what: str = "flnSrtu";
+            if (argc > off + 1 and not value::is_nil([bor]v.threads[tid].stack[base + off + 1])) {
+                what = check_str_arg(v, tid, base, argc, off + 1, "getinfo") || on(e) { return ret_err(e); };
+            };
+            when([bor]f_arg) {
+                is(value::Value::Closure(cid)) {
+                    var info: int = heap::table_new(v, 0, 12);
+                    dbg_fill_info(v, info, true, cid, -1, -1, false, what);
+                    return ret_one(v, tid, ret_dest, value::Value::Table(info));
+                }
+                is(value::Value::Native(nid)) {
+                    var info: int = heap::table_new(v, 0, 12);
+                    dbg_fill_info(v, info, false, -1, nid, -1, false, what);
+                    return ret_one(v, tid, ret_dest, value::Value::Table(info));
+                }
+                * {
+                    var lvl: int = check_int_arg([bor]v, tid, base, argc, off, "getinfo") || on(e) { return ret_err(e); };
+                    var fidx: int = dbg_find_frame([bor]v, target_tid, lvl);
+                    if (fidx < 0) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+                    var fk: int = v.threads[target_tid].frames[fidx].kind;
+                    var is_tail: bol = v.threads[target_tid].frames[fidx].is_tail;
+                    var info: int = heap::table_new(v, 0, 12);
+                    if (fk == heap::FRAME_LUA) {
+                        var cid: int = v.threads[target_tid].frames[fidx].closure_id;
+                        var ln: int = vm::frame_current_line([bor]v, target_tid, fidx);
+                        dbg_fill_info(v, info, true, cid, -1, ln, is_tail, what);
+                    } else {
+                        var nid: int = v.threads[target_tid].frames[fidx].native_id;
+                        dbg_fill_info(v, info, false, -1, nid, -1, is_tail, what);
+                    };
+                    return ret_one(v, tid, ret_dest, value::Value::Table(info));
+                }
+            };
+        }
+        case(DBG_GETLOCAL) {
+            var[mut] target_tid: int = tid;
+            var[mut] off: int = 0;
+            if (argc >= 1) {
+                when([bor]v.threads[tid].stack[base]) {
+                    is(value::Value::Thread(t)) { target_tid = t; off = 1; }
+                    * {}
+                };
+            };
+            var f_arg: value::Value = arg_at([bor]v, tid, base, argc, off);
+            var idx: int = check_int_arg([bor]v, tid, base, argc, off + 1, "getlocal") || on(e) { return ret_err(e); };
+            // Function form: debug.getlocal(fn, idx) returns parameter name only.
+            when([bor]f_arg) {
+                is(value::Value::Closure(cid)) {
+                    var pid: int = v.closures[cid].proto_id;
+                    if (idx >= 1 and idx <= v.protos[pid].num_params and idx <= .len(v.protos[pid].debug_locals)) {
+                        var pname: str = v.protos[pid].debug_locals[idx - 1].name;
+                        var nsid: int = heap::intern_str(v, pname);
+                        return ret_one(v, tid, ret_dest, value::Value::Str(nsid));
+                    };
+                    return ret_one(v, tid, ret_dest, value::Value::Nil);
+                }
+                * {}
+            };
+            var lvl: int = check_int_arg([bor]v, tid, base, argc, off, "getlocal") || on(e) { return ret_err(e); };
+            var fidx: int = dbg_find_frame([bor]v, target_tid, lvl);
+            if (fidx < 0) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+            if (v.threads[target_tid].frames[fidx].kind != heap::FRAME_LUA) {
+                return ret_one(v, tid, ret_dest, value::Value::Nil);
+            };
+            // Negative idx queries varargs.
+            if (idx < 0) {
+                var vcnt: int = v.threads[target_tid].frames[fidx].vararg_count;
+                if (vcnt <= 0 or idx < 0 - vcnt) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+                var vidx: int = (0 - idx) - 1;
+                var vbase: int = v.threads[target_tid].frames[fidx].vararg_base;
+                var val_out: value::Value = v.threads[target_tid].stack[vbase + vidx];
+                var nsid: int = heap::intern_str(v, "(vararg)");
+                return ret_two(v, tid, ret_dest, value::Value::Str(nsid), val_out);
+            };
+            var cid: int = v.threads[target_tid].frames[fidx].closure_id;
+            var pid: int = v.closures[cid].proto_id;
+            var[mut] pc: int = v.threads[target_tid].frames[fidx].pc - 1;
+            if (pc < 0) { pc = 0; };
+            var fbase: int = v.threads[target_tid].frames[fidx].base;
+            var found: vec[int] = dbg_find_local_reg([bor]v, pid, pc, idx);
+            if (found[0] == 0) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+            var reg: int = found[1];
+            var dl_idx: int = found[2];
+            var lname: str = v.protos[pid].debug_locals[dl_idx].name;
+            var lval: value::Value = v.threads[target_tid].stack[fbase + reg];
+            var nsid: int = heap::intern_str(v, lname);
+            return ret_two(v, tid, ret_dest, value::Value::Str(nsid), lval);
+        }
+        case(DBG_SETLOCAL) {
+            var[mut] target_tid: int = tid;
+            var[mut] off: int = 0;
+            if (argc >= 1) {
+                when([bor]v.threads[tid].stack[base]) {
+                    is(value::Value::Thread(t)) { target_tid = t; off = 1; }
+                    * {}
+                };
+            };
+            var lvl: int = check_int_arg([bor]v, tid, base, argc, off, "setlocal") || on(e) { return ret_err(e); };
+            var idx: int = check_int_arg([bor]v, tid, base, argc, off + 1, "setlocal") || on(e) { return ret_err(e); };
+            var new_val: value::Value = arg_at([bor]v, tid, base, argc, off + 2);
+            var fidx: int = dbg_find_frame([bor]v, target_tid, lvl);
+            if (fidx < 0) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+            if (v.threads[target_tid].frames[fidx].kind != heap::FRAME_LUA) {
+                return ret_one(v, tid, ret_dest, value::Value::Nil);
+            };
+            if (idx < 0) {
+                var vcnt: int = v.threads[target_tid].frames[fidx].vararg_count;
+                if (vcnt <= 0 or idx < 0 - vcnt) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+                var vidx: int = (0 - idx) - 1;
+                var vbase: int = v.threads[target_tid].frames[fidx].vararg_base;
+                v.threads[target_tid].stack[vbase + vidx] = new_val;
+                var nsid: int = heap::intern_str(v, "(vararg)");
+                return ret_one(v, tid, ret_dest, value::Value::Str(nsid));
+            };
+            var cid: int = v.threads[target_tid].frames[fidx].closure_id;
+            var pid: int = v.closures[cid].proto_id;
+            var[mut] pc: int = v.threads[target_tid].frames[fidx].pc - 1;
+            if (pc < 0) { pc = 0; };
+            var fbase: int = v.threads[target_tid].frames[fidx].base;
+            var found: vec[int] = dbg_find_local_reg([bor]v, pid, pc, idx);
+            if (found[0] == 0) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+            var reg: int = found[1];
+            var dl_idx: int = found[2];
+            var lname: str = v.protos[pid].debug_locals[dl_idx].name;
+            v.threads[target_tid].stack[fbase + reg] = new_val;
+            var nsid: int = heap::intern_str(v, lname);
+            return ret_one(v, tid, ret_dest, value::Value::Str(nsid));
+        }
+        case(DBG_GETUPVALUE) {
+            var f_arg: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var idx: int = check_int_arg([bor]v, tid, base, argc, 1, "getupvalue") || on(e) { return ret_err(e); };
+            when([bor]f_arg) {
+                is(value::Value::Closure(cid)) {
+                    if (idx < 1 or idx > .len(v.closures[cid].upvalues)) {
+                        return ret_one(v, tid, ret_dest, value::Value::Nil);
+                    };
+                    var pid: int = v.closures[cid].proto_id;
+                    var uvid: int = v.closures[cid].upvalues[idx - 1];
+                    var uv_val: value::Value = heap::upvalue_get([bor]v, uvid);
+                    var[mut] uv_name: str = "";
+                    if (idx - 1 < .len(v.protos[pid].upvalues)) {
+                        uv_name = v.protos[pid].upvalues[idx - 1].name;
+                    };
+                    var nsid: int = heap::intern_str(v, uv_name);
+                    return ret_two(v, tid, ret_dest, value::Value::Str(nsid), uv_val);
+                }
+                is(value::Value::Native(nid)) {
+                    if (idx < 1 or idx > .len(v.callbacks[nid].upvalues)) {
+                        return ret_one(v, tid, ret_dest, value::Value::Nil);
+                    };
+                    var uv_val: value::Value = v.callbacks[nid].upvalues[idx - 1];
+                    var nsid: int = heap::intern_str(v, "");
+                    return ret_two(v, tid, ret_dest, value::Value::Str(nsid), uv_val);
+                }
+                * { return ret_err("bad argument #1 to 'getupvalue' (function expected)"); }
+            };
+        }
+        case(DBG_SETUPVALUE) {
+            var f_arg: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var idx: int = check_int_arg([bor]v, tid, base, argc, 1, "setupvalue") || on(e) { return ret_err(e); };
+            var new_val: value::Value = arg_at([bor]v, tid, base, argc, 2);
+            when([bor]f_arg) {
+                is(value::Value::Closure(cid)) {
+                    if (idx < 1 or idx > .len(v.closures[cid].upvalues)) {
+                        return ret_one(v, tid, ret_dest, value::Value::Nil);
+                    };
+                    var pid: int = v.closures[cid].proto_id;
+                    var uvid: int = v.closures[cid].upvalues[idx - 1];
+                    heap::upvalue_set(v, uvid, new_val);
+                    var[mut] uv_name: str = "";
+                    if (idx - 1 < .len(v.protos[pid].upvalues)) {
+                        uv_name = v.protos[pid].upvalues[idx - 1].name;
+                    };
+                    var nsid: int = heap::intern_str(v, uv_name);
+                    return ret_one(v, tid, ret_dest, value::Value::Str(nsid));
+                }
+                is(value::Value::Native(nid)) {
+                    if (idx < 1 or idx > .len(v.callbacks[nid].upvalues)) {
+                        return ret_one(v, tid, ret_dest, value::Value::Nil);
+                    };
+                    v.callbacks[nid].upvalues[idx - 1] = new_val;
+                    var nsid: int = heap::intern_str(v, "");
+                    return ret_one(v, tid, ret_dest, value::Value::Str(nsid));
+                }
+                * { return ret_err("bad argument #1 to 'setupvalue' (function expected)"); }
+            };
+        }
+        case(DBG_UPVALUEID) {
+            var f_arg: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var idx: int = check_int_arg([bor]v, tid, base, argc, 1, "upvalueid") || on(e) { return ret_err(e); };
+            when([bor]f_arg) {
+                is(value::Value::Closure(cid)) {
+                    if (idx < 1 or idx > .len(v.closures[cid].upvalues)) {
+                        return ret_err("bad argument #2 to 'upvalueid' (invalid upvalue index)");
+                    };
+                    var uvid: int = v.closures[cid].upvalues[idx - 1];
+                    // Cache a canonical userdata per upvalue cell in registry so equal upvalues share identity.
+                    var reg: int = v.registry_table;
+                    var key_str: str = "_UV_" + std::fmt::int_to_str(uvid);
+                    var existing: value::Value = heap::table_raw_get_cstr([bor]v, reg, key_str);
+                    if (not value::is_nil([bor]existing)) {
+                        return ret_one(v, tid, ret_dest, existing);
+                    };
+                    var uid: int = heap::userdata_new(v, heap::UD_UPVAL_ID, -1, uvid, 0, false, "");
+                    var uv_tok: value::Value = value::Value::UserData(uid);
+                    heap::set_field_str(v, reg, key_str, uv_tok);
+                    return ret_one(v, tid, ret_dest, uv_tok);
+                }
+                * { return ret_err("bad argument #1 to 'upvalueid' (Lua function expected)"); }
+            };
+        }
+        case(DBG_UPVALUEJOIN) {
+            var f1: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var n1: int = check_int_arg([bor]v, tid, base, argc, 1, "upvaluejoin") || on(e) { return ret_err(e); };
+            var f2: value::Value = arg_at([bor]v, tid, base, argc, 2);
+            var n2: int = check_int_arg([bor]v, tid, base, argc, 3, "upvaluejoin") || on(e) { return ret_err(e); };
+            var[mut] c1: int = -1;
+            var[mut] c2: int = -1;
+            when([bor]f1) { is(value::Value::Closure(id)) { c1 = id; } * { return ret_err("bad argument #1 to 'upvaluejoin' (Lua function expected)"); } };
+            when([bor]f2) { is(value::Value::Closure(id)) { c2 = id; } * { return ret_err("bad argument #3 to 'upvaluejoin' (Lua function expected)"); } };
+            if (n1 < 1 or n1 > .len(v.closures[c1].upvalues)) { return ret_err("bad argument #2 to 'upvaluejoin' (invalid upvalue index)"); };
+            if (n2 < 1 or n2 > .len(v.closures[c2].upvalues)) { return ret_err("bad argument #4 to 'upvaluejoin' (invalid upvalue index)"); };
+            var src_uv: int = v.closures[c2].upvalues[n2 - 1];
+            v.closures[c1].upvalues[n1 - 1] = src_uv;
+            return ret_none();
+        }
+        case(DBG_GETUSERVALUE) {
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var n: int = opt_int_arg([bor]v, tid, base, argc, 1, 1, "getuservalue") || on(e) { return ret_err(e); };
+            when([bor]av) {
+                is(value::Value::UserData(uid)) {
+                    if (n < 1 or n > .len(v.userdata[uid].uservalues)) {
+                        return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Bool(false));
+                    };
+                    var uvv: value::Value = v.userdata[uid].uservalues[n - 1];
+                    return ret_two(v, tid, ret_dest, uvv, value::Value::Bool(true));
+                }
+                * { return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Bool(false)); }
+            };
+        }
+        case(DBG_SETUSERVALUE) {
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var uv_val: value::Value = arg_at([bor]v, tid, base, argc, 1);
+            var n: int = opt_int_arg([bor]v, tid, base, argc, 2, 1, "setuservalue") || on(e) { return ret_err(e); };
+            when([bor]av) {
+                is(value::Value::UserData(uid)) {
+                    if (n < 1 or n > .len(v.userdata[uid].uservalues)) {
+                        return ret_one(v, tid, ret_dest, value::Value::Nil);
+                    };
+                    v.userdata[uid].uservalues[n - 1] = uv_val;
+                    return ret_one(v, tid, ret_dest, av);
+                }
+                * { return ret_err("bad argument #1 to 'setuservalue' (userdata expected)"); }
+            };
+        }
+        case(DBG_TRACEBACK) {
+            var[mut] target_tid: int = tid;
+            var[mut] off: int = 0;
+            if (argc >= 1) {
+                when([bor]v.threads[tid].stack[base]) {
+                    is(value::Value::Thread(t)) { target_tid = t; off = 1; }
+                    * {}
+                };
+            };
+            var msg_v: value::Value = arg_at([bor]v, tid, base, argc, off);
+            if (not value::is_nil([bor]msg_v)) {
+                var[mut] is_str_or_num: bol = false;
+                when([bor]msg_v) {
+                    is(value::Value::Str(_)) { is_str_or_num = true; }
+                    is(value::Value::Int(_)) { is_str_or_num = true; }
+                    is(value::Value::Float(_)) { is_str_or_num = true; }
+                    * {}
+                };
+                if (not is_str_or_num) {
+                    return ret_one(v, tid, ret_dest, msg_v);
+                };
+            };
+            var[mut] msg: str = "";
+            if (not value::is_nil([bor]msg_v)) {
+                msg = vm::value_to_string_raw([bor]v, [bor]msg_v);
+            };
+            var[mut] def_lvl: int = 1;
+            if (target_tid != tid) { def_lvl = 0; };
+            var lvl: int = opt_int_arg([bor]v, tid, base, argc, off + 1, def_lvl, "traceback") || on(e) { return ret_err(e); };
+            var tb: str = vm::build_traceback([bor]v, target_tid, msg, lvl);
+            var sid: int = heap::intern_str(v, tb);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        * { return ret_err("unknown debug function"); }
+    };
+};

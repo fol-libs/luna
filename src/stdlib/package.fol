@@ -1,0 +1,327 @@
+// Lua 5.4 package standard library and require().
+
+con PKG_REQUIRE: int = 1;
+con PKG_SEARCHPATH: int = 2;
+con PKG_SEARCH_PRELOAD: int = 3;
+con PKG_SEARCH_LUA: int = 4;
+con PKG_REQUIRE_FINISH: int = 5;
+
+pro[exp] load_package(v[mut, bor]: heap::Vm): non = {
+    var pt: int = heap::table_new(v, 0, 10);
+    var loaded: int = heap::table_new(v, 0, 16);
+    var preload: int = heap::table_new(v, 0, 8);
+    var searchers: int = heap::table_new(v, 2, 0);
+
+    var cfg_sid: int = heap::intern_str(v, "/\n;\n?\n!\n-\n");
+    var path_sid: int = heap::intern_str(v, "./?.lua;./?/init.lua");
+    heap::set_field_str(v, pt, "config", value::Value::Str(cfg_sid));
+    heap::set_field_str(v, pt, "path", value::Value::Str(path_sid));
+    heap::set_field_str(v, pt, "loaded", value::Value::Table(loaded));
+    heap::set_field_str(v, pt, "preload", value::Value::Table(preload));
+
+    var s1: int = heap::native_new(v, NK_PACKAGE, PKG_SEARCH_PRELOAD, "searcher_preload", {});
+    var s2: int = heap::native_new(v, NK_PACKAGE, PKG_SEARCH_LUA, "searcher_lua", {});
+    var _a1: int = heap::table_raw_set(v, searchers, value::Value::Int(1), value::Value::Native(s1)) || on(_) { 0 };
+    var _a2: int = heap::table_raw_set(v, searchers, value::Value::Int(2), value::Value::Native(s2)) || on(_) { 0 };
+    heap::set_field_str(v, pt, "searchers", value::Value::Table(searchers));
+    heap::register_native(v, pt, "searchpath", NK_PACKAGE, PKG_SEARCHPATH);
+
+    // Pre-register already-loaded standard libraries in package.loaded.
+    var g: int = v.globals_table;
+    heap::set_field_str(v, loaded, "_G", value::Value::Table(g));
+    heap::set_field_str(v, loaded, "package", value::Value::Table(pt));
+    var std_names: vec[str] = { "string", "table", "math", "coroutine", "utf8", "io", "os", "debug" };
+    var[mut] i: int = 0;
+    while (i < .len(std_names)) {
+        var nm: str = std_names[i];
+        var gv: value::Value = heap::table_raw_get_cstr([bor]v, g, nm);
+        if (not value::is_nil([bor]gv)) {
+            heap::set_field_str(v, loaded, nm, gv);
+        };
+        i = i + 1;
+    };
+
+    var reg: int = v.registry_table;
+    heap::set_field_str(v, reg, "_LOADED", value::Value::Table(loaded));
+    heap::set_field_str(v, reg, "_PRELOAD", value::Value::Table(preload));
+    heap::set_global_str(v, "package", value::Value::Table(pt));
+    heap::register_native(v, g, "require", NK_PACKAGE, PKG_REQUIRE);
+    return;
+};
+
+fun pkg_replace_all(haystack: str, needle: str, repl: str): str = {
+    var nlen: int = .len(needle);
+    if (nlen == 0) { return haystack; };
+    var hlen: int = .len(haystack);
+    var[mut] out: str = "";
+    var[mut] i: int = 0;
+    while (i < hlen) {
+        if (i + nlen <= hlen and std::strn::sub(haystack, i, nlen) == needle) {
+            out = out + repl;
+            i = i + nlen;
+        } else {
+            out = out + std::strn::sub(haystack, i, 1);
+            i = i + 1;
+        };
+    };
+    return out;
+};
+
+// Search for `name` along semicolon-delimited `path_tpl`, replacing `sep` with `rep`.
+// Returns { found_path, "" } or { "", error_lines }.
+pro pkg_find_on_path(name: str, path_tpl: str, sep: str, rep: str): vec[str] = {
+    var mapped: str = pkg_replace_all(name, sep, rep);
+    var templates: vec[str] = std::strn::split(path_tpl, ";");
+    var[mut] errs: str = "";
+    var[mut] i: int = 0;
+    while (i < .len(templates)) {
+        var tpl: str = templates[i];
+        if (.len(tpl) > 0) {
+            var candidate: str = pkg_replace_all(tpl, "?", mapped);
+            if (.is_file(candidate)) {
+                return { candidate, "" };
+            };
+            errs = errs + "\n\tno file '" + candidate + "'";
+        };
+        i = i + 1;
+    };
+    return { "", errs };
+};
+
+pro resume_require_cont(v[mut, bor]: heap::Vm, tid: int, ret_dest: int): vm::NativeOutcome = {
+    var top_i: int = .len(v.threads[tid].frames) - 1;
+    var exp_ret: int = v.threads[tid].frames[top_i].expected_results;
+    var mbase: int = v.threads[tid].frames[top_i].base;
+    var[mut] loaded_id: int = -1;
+    when([bor]v.threads[tid].frames[top_i].cont_val) { is(value::Value::Table(lid)) { loaded_id = lid; } * {} };
+    var[mut] searchers_id: int = -1;
+    when([bor]v.threads[tid].frames[top_i].cont_val2) { is(value::Value::Table(sid)) { searchers_id = sid; } * {} };
+    var name_v: value::Value = v.threads[tid].frames[top_i].cont_list[0];
+    var[mut] name_str: str = "";
+    when([bor]name_v) { is(value::Value::Str(nsid)) { name_str = heap::str_to_str([bor]v, nsid); } * {} };
+    var[mut] sidx: int = v.threads[tid].frames[top_i].cont_a;
+    var state: int = v.threads[tid].frames[top_i].cont_b;
+    var[mut] errs: str = v.threads[tid].frames[top_i].cont_str;
+
+    if (state == 1) {
+        var[mut] r0: value::Value = value::Value::Nil;
+        var[mut] r1: value::Value = value::Value::Nil;
+        if (mbase < .len(v.threads[tid].stack)) { r0 = v.threads[tid].stack[mbase]; };
+        if (mbase + 1 < .len(v.threads[tid].stack)) { r1 = v.threads[tid].stack[mbase + 1]; };
+        var[mut] is_callable: bol = false;
+        when([bor]r0) {
+            is(value::Value::Closure(_)) { is_callable = true; }
+            is(value::Value::Native(_)) { is_callable = true; }
+            * {
+                var cmm: value::Value = vm::get_meta_field([bor]v, [bor]r0, value::MM_CALL);
+                if (not value::is_nil([bor]cmm)) { is_callable = true; };
+            }
+        };
+        if (is_callable) {
+            var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+            var fin_nid: int = heap::native_new(v, NK_PACKAGE, PKG_REQUIRE_FINISH, "require_finish", {});
+            v.callbacks[fin_nid].upvalues = {
+                value::Value::Table(loaded_id),
+                name_v,
+                r1,
+            };
+            var res_slot: int = .len(v.threads[tid].stack);
+            heap::thread_ensure_stack(v, tid, res_slot + 1);
+            v.threads[tid].stack[res_slot] = value::Value::Nil;
+            var[mut] ffr: heap::CallFrame = heap::default_frame();
+            ffr.kind = heap::FRAME_NATIVE;
+            ffr.native_id = fin_nid;
+            ffr.base = res_slot;
+            ffr.cont_a = 1;
+            ffr.return_dest = ret_dest;
+            ffr.expected_results = exp_ret;
+            v.threads[tid].frames.push([mov]ffr);
+
+            var largs: vec[value::Value] = { name_v, r1 };
+            var _pc: int = vm::push_call_frame(v, tid, r0, [bor]largs, res_slot, 1, false) || on(e) {
+                return ret_err(e);
+            };
+            return vm::NativeOutcome::PushedFrame;
+        };
+        when([bor]r0) {
+            is(value::Value::Str(_)) {
+                var part: str = vm::value_to_string_raw([bor]v, [bor]r0);
+                if (.len(part) > 0) {
+                    if (std::strn::find(part, "\n\t") == 0) {
+                        errs = errs + part;
+                    } else {
+                        errs = errs + "\n\t" + part;
+                    };
+                };
+            }
+            is(value::Value::Int(_)) { errs = errs + "\n\t" + vm::value_to_string_raw([bor]v, [bor]r0); }
+            is(value::Value::Float(_)) { errs = errs + "\n\t" + vm::value_to_string_raw([bor]v, [bor]r0); }
+            * {}
+        };
+        v.threads[tid].frames[top_i].cont_str = errs;
+    };
+
+    var searcher: value::Value = heap::table_raw_get([bor]v, searchers_id, value::Value::Int(sidx));
+    if (value::is_nil([bor]searcher)) {
+        return ret_err("module '" + name_str + "' not found:" + errs);
+    };
+    v.threads[tid].frames[top_i].cont_a = sidx + 1;
+    v.threads[tid].frames[top_i].cont_b = 1;
+    heap::thread_ensure_stack(v, tid, mbase + 2);
+    v.threads[tid].stack[mbase] = value::Value::Nil;
+    v.threads[tid].stack[mbase + 1] = value::Value::Nil;
+    var sargs: vec[value::Value] = { name_v };
+    var _ps: int = vm::push_call_frame(v, tid, searcher, [bor]sargs, mbase, 2, false) || on(e) {
+        return ret_err(e);
+    };
+    return vm::NativeOutcome::PushedFrame;
+};
+
+pro call_package(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    native_id: int,
+    tag: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): vm::NativeOutcome = {
+    if (argc == -1 and tag == PKG_REQUIRE) {
+        return resume_require_cont(v, tid, ret_dest);
+    };
+    when(tag) {
+        case(PKG_SEARCHPATH) {
+            var name: str = check_str_arg(v, tid, base, argc, 0, "searchpath") || on(e) { return ret_err(e); };
+            var pstr: str = check_str_arg(v, tid, base, argc, 1, "searchpath") || on(e) { return ret_err(e); };
+            var[mut] sep: str = ".";
+            var[mut] rep: str = "/";
+            if (argc >= 3 and not value::is_nil([bor]v.threads[tid].stack[base + 2])) {
+                sep = check_str_arg(v, tid, base, argc, 2, "searchpath") || on(e) { return ret_err(e); };
+            };
+            if (argc >= 4 and not value::is_nil([bor]v.threads[tid].stack[base + 3])) {
+                rep = check_str_arg(v, tid, base, argc, 3, "searchpath") || on(e) { return ret_err(e); };
+            };
+            var res: vec[str] = pkg_find_on_path(name, pstr, sep, rep);
+            if (.len(res[0]) > 0) {
+                var psid: int = heap::intern_str(v, res[0]);
+                return ret_one(v, tid, ret_dest, value::Value::Str(psid));
+            };
+            var esid: int = heap::intern_str(v, res[1]);
+            return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+        }
+        case(PKG_SEARCH_PRELOAD) {
+            var name: str = check_str_arg(v, tid, base, argc, 0, "searcher_preload") || on(e) { return ret_err(e); };
+            var g_id: int = v.globals_table;
+            var pt_v: value::Value = heap::table_raw_get_cstr([bor]v, g_id, "package");
+            when([bor]pt_v) {
+                is(value::Value::Table(pt)) {
+                    var pre_v: value::Value = heap::table_raw_get_cstr([bor]v, pt, "preload");
+                    when([bor]pre_v) {
+                        is(value::Value::Table(pre)) {
+                            var loader: value::Value = heap::table_raw_get_cstr([bor]v, pre, name);
+                            if (not value::is_nil([bor]loader)) {
+                                var tag_sid: int = heap::intern_str(v, ":preload:");
+                                return ret_two(v, tid, ret_dest, loader, value::Value::Str(tag_sid));
+                            };
+                        }
+                        * {}
+                    };
+                }
+                * {}
+            };
+            var esid: int = heap::intern_str(v, "no field package.preload['" + name + "']");
+            return ret_one(v, tid, ret_dest, value::Value::Str(esid));
+        }
+        case(PKG_SEARCH_LUA) {
+            var name: str = check_str_arg(v, tid, base, argc, 0, "searcher_lua") || on(e) { return ret_err(e); };
+            var[mut] path_tpl: str = "./?.lua;./?/init.lua";
+            var g_id: int = v.globals_table;
+            var pt_v: value::Value = heap::table_raw_get_cstr([bor]v, g_id, "package");
+            when([bor]pt_v) {
+                is(value::Value::Table(pt)) {
+                    var pv: value::Value = heap::table_raw_get_cstr([bor]v, pt, "path");
+                    when([bor]pv) {
+                        is(value::Value::Str(psid)) { path_tpl = value::bytes_to_str_lossy([bor]v.strings[psid].bytes); }
+                        * {}
+                    };
+                }
+                * {}
+            };
+            var found: vec[str] = pkg_find_on_path(name, path_tpl, ".", "/");
+            if (.len(found[0]) == 0) {
+                var esid: int = heap::intern_str(v, found[1]);
+                return ret_one(v, tid, ret_dest, value::Value::Str(esid));
+            };
+            var fpath: str = found[0];
+            var pfh: int = std::fs::open_read(fpath);
+            if (pfh < 0) {
+                return ret_err("error loading module '" + name + "' from file '" + fpath + "':\n\t" + std::os::error());
+            };
+            std::fs::close(pfh);
+            var bytes: vec[u8] = .read_bytes(fpath);
+            var cid: int = compiler::load_chunk(v, [bor]bytes, "@" + fpath, "bt", value::Value::Table(g_id)) || on(e) {
+                return ret_err("error loading module '" + name + "' from file '" + fpath + "':\n\t" + e.msg);
+            };
+            var fsid: int = heap::intern_str(v, fpath);
+            return ret_two(v, tid, ret_dest, value::Value::Closure(cid), value::Value::Str(fsid));
+        }
+        case(PKG_REQUIRE) {
+            var name: str = check_str_arg(v, tid, base, argc, 0, "require") || on(e) { return ret_err(e); };
+            var g_id: int = v.globals_table;
+            var pt_v: value::Value = heap::table_raw_get_cstr([bor]v, g_id, "package");
+            var[mut] loaded_id: int = -1;
+            var[mut] searchers_id: int = -1;
+            when([bor]pt_v) {
+                is(value::Value::Table(pt)) {
+                    var lv: value::Value = heap::table_raw_get_cstr([bor]v, pt, "loaded");
+                    when([bor]lv) { is(value::Value::Table(lid)) { loaded_id = lid; } * {} };
+                    var sv: value::Value = heap::table_raw_get_cstr([bor]v, pt, "searchers");
+                    when([bor]sv) { is(value::Value::Table(sid)) { searchers_id = sid; } * {} };
+                }
+                * {}
+            };
+            if (loaded_id < 0) { return ret_err("'package.loaded' must be a table"); };
+            var existing: value::Value = heap::table_raw_get_cstr([bor]v, loaded_id, name);
+            if (value::is_truthy([bor]existing)) {
+                return ret_one(v, tid, ret_dest, existing);
+            };
+            if (searchers_id < 0) { return ret_err("'package.searchers' must be a table"); };
+
+            var nsid: int = heap::intern_str(v, name);
+            var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+            var mbase: int = .len(v.threads[tid].stack);
+            var[mut] rfr: heap::CallFrame = heap::default_frame();
+            rfr.kind = heap::FRAME_REQUIRE_CONT;
+            rfr.native_id = native_id;
+            rfr.base = mbase;
+            rfr.return_dest = ret_dest;
+            rfr.expected_results = exp_ret;
+            rfr.cont_val = value::Value::Table(loaded_id);
+            rfr.cont_val2 = value::Value::Table(searchers_id);
+            rfr.cont_list = { value::Value::Str(nsid) };
+            rfr.cont_str = "";
+            rfr.cont_a = 1;
+            rfr.cont_b = 0;
+            v.threads[tid].frames.push([mov]rfr);
+            return resume_require_cont(v, tid, ret_dest);
+        }
+        case(PKG_REQUIRE_FINISH) {
+            var[mut] loaded_id: int = -1;
+            when([bor]v.callbacks[native_id].upvalues[0]) { is(value::Value::Table(lid)) { loaded_id = lid; } * {} };
+            var name_v: value::Value = v.callbacks[native_id].upvalues[1];
+            var ldata: value::Value = v.callbacks[native_id].upvalues[2];
+            var mod_ret: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            if (not value::is_nil([bor]mod_ret)) {
+                var _s: int = heap::table_raw_set(v, loaded_id, name_v, mod_ret) || on(e) { return ret_err(e); };
+            };
+            var cur: value::Value = heap::table_raw_get([bor]v, loaded_id, name_v);
+            if (value::is_nil([bor]cur)) {
+                var _s: int = heap::table_raw_set(v, loaded_id, name_v, value::Value::Bool(true)) || on(e) { return ret_err(e); };
+                cur = value::Value::Bool(true);
+            };
+            return ret_two(v, tid, ret_dest, cur, ldata);
+        }
+        * { return ret_err("unknown package function"); }
+    };
+};

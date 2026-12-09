@@ -1,0 +1,384 @@
+// Lua 5.4 os standard library: clock, date, difftime, execute, exit, getenv, remove, rename, time, tmpname.
+
+con OS_CLOCK: int = 1;
+con OS_DATE: int = 2;
+con OS_DIFFTIME: int = 3;
+con OS_EXECUTE: int = 4;
+con OS_EXIT: int = 5;
+con OS_GETENV: int = 6;
+con OS_REMOVE: int = 7;
+con OS_RENAME: int = 8;
+con OS_TIME: int = 9;
+con OS_TMPNAME: int = 10;
+
+con I32_MIN_LIMIT: int = -2147483648;
+con I32_MAX_LIMIT: int = 2147483647;
+
+pro[exp] load_os(v[mut, bor]: heap::Vm): non = {
+    var ot: int = heap::table_new(v, 0, 12);
+    heap::register_native(v, ot, "clock", NK_OS, OS_CLOCK);
+    heap::register_native(v, ot, "date", NK_OS, OS_DATE);
+    heap::register_native(v, ot, "difftime", NK_OS, OS_DIFFTIME);
+    heap::register_native(v, ot, "execute", NK_OS, OS_EXECUTE);
+    heap::register_native(v, ot, "exit", NK_OS, OS_EXIT);
+    heap::register_native(v, ot, "getenv", NK_OS, OS_GETENV);
+    heap::register_native(v, ot, "remove", NK_OS, OS_REMOVE);
+    heap::register_native(v, ot, "rename", NK_OS, OS_RENAME);
+    heap::register_native(v, ot, "time", NK_OS, OS_TIME);
+    heap::register_native(v, ot, "tmpname", NK_OS, OS_TMPNAME);
+    heap::set_global_str(v, "os", value::Value::Table(ot));
+    return;
+};
+
+fun os_pad2(n: int): str = {
+    var s: str = std::fmt::int_to_str(n);
+    if (.len(s) < 2) { return "0" + s; };
+    return s;
+};
+
+fun os_pad3(n: int): str = {
+    var[mut] s: str = std::fmt::int_to_str(n);
+    while (.len(s) < 3) { s = "0" + s; };
+    return s;
+};
+
+fun os_pad4(n: int): str = {
+    var[mut] s: str = std::fmt::int_to_str(n);
+    while (.len(s) < 4) { s = "0" + s; };
+    return s;
+};
+
+fun os_weekday_short(wday0: int): str = {
+    when(wday0) {
+        case(0) { return "Sun"; }
+        case(1) { return "Mon"; }
+        case(2) { return "Tue"; }
+        case(3) { return "Wed"; }
+        case(4) { return "Thu"; }
+        case(5) { return "Fri"; }
+        case(6) { return "Sat"; }
+        * { return "Sun"; }
+    };
+};
+
+fun os_weekday_long(wday0: int): str = {
+    when(wday0) {
+        case(0) { return "Sunday"; }
+        case(1) { return "Monday"; }
+        case(2) { return "Tuesday"; }
+        case(3) { return "Wednesday"; }
+        case(4) { return "Thursday"; }
+        case(5) { return "Friday"; }
+        case(6) { return "Saturday"; }
+        * { return "Sunday"; }
+    };
+};
+
+fun os_month_short(m1: int): str = {
+    when(m1) {
+        case(1) { return "Jan"; }
+        case(2) { return "Feb"; }
+        case(3) { return "Mar"; }
+        case(4) { return "Apr"; }
+        case(5) { return "May"; }
+        case(6) { return "Jun"; }
+        case(7) { return "Jul"; }
+        case(8) { return "Aug"; }
+        case(9) { return "Sep"; }
+        case(10) { return "Oct"; }
+        case(11) { return "Nov"; }
+        case(12) { return "Dec"; }
+        * { return "Jan"; }
+    };
+};
+
+fun os_month_long(m1: int): str = {
+    when(m1) {
+        case(1) { return "January"; }
+        case(2) { return "February"; }
+        case(3) { return "March"; }
+        case(4) { return "April"; }
+        case(5) { return "May"; }
+        case(6) { return "June"; }
+        case(7) { return "July"; }
+        case(8) { return "August"; }
+        case(9) { return "September"; }
+        case(10) { return "October"; }
+        case(11) { return "November"; }
+        case(12) { return "December"; }
+        * { return "January"; }
+    };
+};
+
+// Format strftime string using parts [year, month, day, hour, minute, second, milli, weekday0, yearday1].
+fun os_format_date(fmt: str, parts[bor]: vec[int]): str / str = {
+    var yr: int = parts[0];
+    var mo: int = parts[1];
+    var dy: int = parts[2];
+    var hr: int = parts[3];
+    var mn: int = parts[4];
+    var sc: int = parts[5];
+    var wd0: int = parts[7];
+    var yd1: int = parts[8];
+
+    var flen: int = .len(fmt);
+    var[mut] out: str = "";
+    var[mut] i: int = 0;
+    while (i < flen) {
+        var c: int = std::strn::byte_at(fmt, i);
+        if (c != 37) {
+            out = out + std::strn::sub(fmt, i, 1);
+            i = i + 1;
+        } else {
+            i = i + 1;
+            if (i >= flen) { report "invalid conversion specifier '%'"; };
+            var sp: int = std::strn::byte_at(fmt, i);
+            i = i + 1;
+            when(sp) {
+                case(37) { out = out + "%"; }
+                case(97) { out = out + os_weekday_short(wd0); } // %a
+                case(65) { out = out + os_weekday_long(wd0); }  // %A
+                case(98) { out = out + os_month_short(mo); }    // %b
+                case(104) { out = out + os_month_short(mo); }   // %h
+                case(66) { out = out + os_month_long(mo); }     // %B
+                case(99) {
+                    // %c: "Thu Jan 01 00:00:00 1970"
+                    out = out + os_weekday_short(wd0) + " " + os_month_short(mo) + " " + os_pad2(dy) + " " + os_pad2(hr) + ":" + os_pad2(mn) + ":" + os_pad2(sc) + " " + os_pad4(yr);
+                }
+                case(67) { out = out + os_pad2(yr / 100); }     // %C
+                case(100) { out = out + os_pad2(dy); }          // %d
+                case(68) { out = out + os_pad2(mo) + "/" + os_pad2(dy) + "/" + os_pad2(yr % 100); } // %D
+                case(101) {
+                    if (dy < 10) { out = out + " " + std::fmt::int_to_str(dy); }
+                    else { out = out + std::fmt::int_to_str(dy); };
+                }
+                case(70) { out = out + os_pad4(yr) + "-" + os_pad2(mo) + "-" + os_pad2(dy); } // %F
+                case(72) { out = out + os_pad2(hr); }           // %H
+                case(73) {
+                    var h12: int = hr % 12;
+                    if (h12 == 0) { h12 = 12; };
+                    out = out + os_pad2(h12);
+                }
+                case(106) { out = out + os_pad3(yd1); }         // %j
+                case(109) { out = out + os_pad2(mo); }          // %m
+                case(77) { out = out + os_pad2(mn); }           // %M
+                case(110) { out = out + "\n"; }                 // %n
+                case(112) {
+                    if (hr < 12) { out = out + "AM"; } else { out = out + "PM"; };
+                }
+                case(114) {
+                    var h12: int = hr % 12;
+                    if (h12 == 0) { h12 = 12; };
+                    var ampm: str = "AM";
+                    if (hr >= 12) { ampm = "PM"; };
+                    out = out + os_pad2(h12) + ":" + os_pad2(mn) + ":" + os_pad2(sc) + " " + ampm;
+                }
+                case(82) { out = out + os_pad2(hr) + ":" + os_pad2(mn); } // %R
+                case(83) { out = out + os_pad2(sc); }           // %S
+                case(116) { out = out + "\t"; }                 // %t
+                case(84) { out = out + os_pad2(hr) + ":" + os_pad2(mn) + ":" + os_pad2(sc); } // %T
+                case(88) { out = out + os_pad2(hr) + ":" + os_pad2(mn) + ":" + os_pad2(sc); } // %X
+                case(120) { out = out + os_pad2(mo) + "/" + os_pad2(dy) + "/" + os_pad2(yr % 100); } // %x
+                case(117) {
+                    var uday: int = wd0;
+                    if (uday == 0) { uday = 7; };
+                    out = out + std::fmt::int_to_str(uday);
+                }
+                case(119) { out = out + std::fmt::int_to_str(wd0); } // %w
+                case(85) {
+                    // %U: Sunday-based week number
+                    out = out + os_pad2((yd1 + 7 - wd0) / 7);
+                }
+                case(87) {
+                    // %W: Monday-based week number
+                    var mw: int = (wd0 + 6) % 7;
+                    out = out + os_pad2((yd1 + 7 - mw) / 7);
+                }
+                case(121) { out = out + os_pad2(yr % 100); }    // %y
+                case(89) { out = out + os_pad4(yr); }           // %Y
+                case(122) { out = out + "+0000"; }              // %z
+                case(90) { out = out + "UTC"; }                 // %Z
+                * { report "invalid conversion specifier '%" + std::strn::from_byte(sp) + "'"; }
+            };
+        };
+    };
+    return out;
+};
+
+fun os_time_field(v[bor]: heap::Vm, tbl_id: int, field: str, def_val: int, required: bol): int / str = {
+    var fv: value::Value = heap::table_raw_get_cstr(v, tbl_id, field);
+    if (value::is_nil([bor]fv)) {
+        if (required) { report "field '" + field + "' missing in date table"; };
+        return def_val;
+    };
+    var io: opt[int] = vm::coerce_int_loose(v, [bor]fv);
+    when(io) {
+        on(n) {
+            if (n < I32_MIN_LIMIT or n > I32_MAX_LIMIT) {
+                report "field '" + field + "' is out-of-bound";
+            };
+            return n;
+        }
+        * { report "field '" + field + "' is not an integer"; }
+    };
+};
+
+pro call_os(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    tag: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+): vm::NativeOutcome = {
+    when(tag) {
+        case(OS_CLOCK) {
+            var elapsed_ns: int = .mono_ns() - v.start_time_ns;
+            if (elapsed_ns < 0) { elapsed_ns = 0; };
+            var secs: flt = .int_to_flt(elapsed_ns) / 1000000000.0;
+            return ret_one(v, tid, ret_dest, value::Value::Float(secs));
+        }
+        case(OS_DIFFTIME) {
+            var t2: flt = check_flt_arg([bor]v, tid, base, argc, 0, "difftime") || on(e) { return ret_err(e); };
+            var t1: flt = check_flt_arg([bor]v, tid, base, argc, 1, "difftime") || on(e) { return ret_err(e); };
+            return ret_one(v, tid, ret_dest, value::Value::Float(t2 - t1));
+        }
+        case(OS_DATE) {
+            var[mut] fmt: str = "%c";
+            if (argc >= 1 and not value::is_nil([bor]v.threads[tid].stack[base])) {
+                fmt = check_str_arg(v, tid, base, argc, 0, "date") || on(e) { return ret_err(e); };
+            };
+            var now_sec: int = std::time::now_ms() / 1000;
+            var ts: int = opt_int_arg([bor]v, tid, base, argc, 1, now_sec, "date") || on(e) { return ret_err(e); };
+            if (.len(fmt) > 0 and std::strn::byte_at(fmt, 0) == 33) {
+                fmt = std::strn::sub(fmt, 1, .len(fmt) - 1);
+            };
+            if (ts < -62135596800 or ts > 253402300799) {
+                return ret_err("date result cannot be represented in this installation");
+            };
+            var parts: vec[int] = .time_parts(ts * 1000);
+            if (fmt == "*t") {
+                var dt: int = heap::table_new(v, 0, 10);
+                heap::set_field_str(v, dt, "year", value::Value::Int(parts[0]));
+                heap::set_field_str(v, dt, "month", value::Value::Int(parts[1]));
+                heap::set_field_str(v, dt, "day", value::Value::Int(parts[2]));
+                heap::set_field_str(v, dt, "hour", value::Value::Int(parts[3]));
+                heap::set_field_str(v, dt, "min", value::Value::Int(parts[4]));
+                heap::set_field_str(v, dt, "sec", value::Value::Int(parts[5]));
+                heap::set_field_str(v, dt, "wday", value::Value::Int(parts[7] + 1));
+                heap::set_field_str(v, dt, "yday", value::Value::Int(parts[8]));
+                heap::set_field_str(v, dt, "isdst", value::Value::Bool(false));
+                return ret_one(v, tid, ret_dest, value::Value::Table(dt));
+            };
+            var formatted: str = os_format_date(fmt, [bor]parts) || on(e) { return ret_err(e); };
+            var sid: int = heap::intern_str(v, formatted);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        case(OS_TIME) {
+            if (argc == 0 or value::is_nil([bor]v.threads[tid].stack[base])) {
+                return ret_one(v, tid, ret_dest, value::Value::Int(std::time::now_ms() / 1000));
+            };
+            var tbl_id: int = check_table_arg([bor]v, tid, base, argc, 0, "time") || on(e) { return ret_err(e); };
+            var yr: int = os_time_field([bor]v, tbl_id, "year", 0, true) || on(e) { return ret_err(e); };
+            var mo: int = os_time_field([bor]v, tbl_id, "month", 0, true) || on(e) { return ret_err(e); };
+            var dy: int = os_time_field([bor]v, tbl_id, "day", 0, true) || on(e) { return ret_err(e); };
+            var hr: int = os_time_field([bor]v, tbl_id, "hour", 12, false) || on(e) { return ret_err(e); };
+            var mn: int = os_time_field([bor]v, tbl_id, "min", 0, false) || on(e) { return ret_err(e); };
+            var sc: int = os_time_field([bor]v, tbl_id, "sec", 0, false) || on(e) { return ret_err(e); };
+            if (yr < -1000000 or yr > 1000000 or mo < -1000000 or mo > 1000000
+                or dy < -1000000000 or dy > 1000000000 or hr < -1000000000 or hr > 1000000000
+                or mn < -1000000000 or mn > 1000000000 or sc < -1000000000 or sc > 1000000000) {
+                return ret_err("time result cannot be represented in this installation");
+            };
+            // Normalize out-of-range months/days/hms cleanly.
+            var norm_mo: int = ((mo - 1) % 12 + 12) % 12 + 1;
+            var year_carry: int = (mo - norm_mo) / 12;
+            var base_ms: int = .time_from_parts({ yr + year_carry, norm_mo, 1, 0, 0, 0, 0 });
+            var total_sec: int = base_ms / 1000 + (dy - 1) * 86400 + hr * 3600 + mn * 60 + sc;
+            if (total_sec < -62135596800 or total_sec > 253402300799) {
+                return ret_err("time result cannot be represented in this installation");
+            };
+            // Write normalized fields back to table if mutable.
+            if (not v.tables[tbl_id].readonly) {
+                var norm_parts: vec[int] = .time_parts(total_sec * 1000);
+                heap::set_field_str(v, tbl_id, "year", value::Value::Int(norm_parts[0]));
+                heap::set_field_str(v, tbl_id, "month", value::Value::Int(norm_parts[1]));
+                heap::set_field_str(v, tbl_id, "day", value::Value::Int(norm_parts[2]));
+                heap::set_field_str(v, tbl_id, "hour", value::Value::Int(norm_parts[3]));
+                heap::set_field_str(v, tbl_id, "min", value::Value::Int(norm_parts[4]));
+                heap::set_field_str(v, tbl_id, "sec", value::Value::Int(norm_parts[5]));
+                heap::set_field_str(v, tbl_id, "wday", value::Value::Int(norm_parts[7] + 1));
+                heap::set_field_str(v, tbl_id, "yday", value::Value::Int(norm_parts[8]));
+                heap::set_field_str(v, tbl_id, "isdst", value::Value::Bool(false));
+            };
+            return ret_one(v, tid, ret_dest, value::Value::Int(total_sec));
+        }
+        case(OS_EXECUTE) {
+            if (argc == 0 or value::is_nil([bor]v.threads[tid].stack[base])) {
+                return ret_one(v, tid, ret_dest, value::Value::Bool(true));
+            };
+            var cmd: str = check_str_arg(v, tid, base, argc, 0, "execute") || on(e) { return ret_err(e); };
+            var code: int = std::os::shell(cmd);
+            var ex_sid: int = heap::intern_str(v, "exit");
+            var ok_v: value::Value = value::Value::Bool(true);
+            if (code != 0) { ok_v = value::Value::Nil; };
+            var rvals: vec[value::Value] = { ok_v, value::Value::Str(ex_sid), value::Value::Int(code) };
+            return ret_vals(v, tid, ret_dest, [bor]rvals);
+        }
+        case(OS_EXIT) {
+            var[mut] code: int = 0;
+            if (argc >= 1 and not value::is_nil([bor]v.threads[tid].stack[base])) {
+                var av: value::Value = v.threads[tid].stack[base];
+                when([bor]av) {
+                    is(value::Value::Bool(b)) {
+                        if (b) { code = 0; } else { code = 1; };
+                    }
+                    * {
+                        code = check_int_arg([bor]v, tid, base, argc, 0, "exit") || on(e) { return ret_err(e); };
+                    }
+                };
+            };
+            return vm::NativeOutcome::Exit(code);
+        }
+        case(OS_GETENV) {
+            var name: str = check_str_arg(v, tid, base, argc, 0, "getenv") || on(e) { return ret_err(e); };
+            var got: str = std::os::env(name);
+            if (.len(got) == 0 and std::os::failed()) {
+                return ret_one(v, tid, ret_dest, value::Value::Nil);
+            };
+            var sid: int = heap::intern_str(v, got);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        case(OS_REMOVE) {
+            var path: str = check_str_arg(v, tid, base, argc, 0, "remove") || on(e) { return ret_err(e); };
+            var rc: int = .remove_file(path);
+            if (rc != 0) {
+                var emsg: str = path + ": " + std::os::error();
+                var esid: int = heap::intern_str(v, emsg);
+                return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+            };
+            return ret_one(v, tid, ret_dest, value::Value::Bool(true));
+        }
+        case(OS_RENAME) {
+            var old_p: str = check_str_arg(v, tid, base, argc, 0, "rename") || on(e) { return ret_err(e); };
+            var new_p: str = check_str_arg(v, tid, base, argc, 1, "rename") || on(e) { return ret_err(e); };
+            var rc: int = .rename_file(old_p, new_p);
+            if (rc != 0) {
+                var emsg: str = std::os::error();
+                var esid: int = heap::intern_str(v, emsg);
+                return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+            };
+            return ret_one(v, tid, ret_dest, value::Value::Bool(true));
+        }
+        case(OS_TMPNAME) {
+            var tp: str = std::fs::temp_path("luna-");
+            if (.len(tp) == 0) { return ret_err("unable to generate a unique filename"); };
+            var h: int = std::fs::open_write(tp);
+            if (h < 0) { return ret_err("unable to generate a unique filename"); };
+            var _c: int = std::fs::close(h);
+            var sid: int = heap::intern_str(v, tp);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        * { return ret_err("unknown os function"); }
+    };
+};

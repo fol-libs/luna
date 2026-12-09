@@ -1,0 +1,545 @@
+// Arena heap, string interner, object pools, and VM state container.
+
+use std: pkg = {"std"};
+
+con[exp] DEFAULT_MAX_CALL_DEPTH: int = 100000;
+con[exp] MAX_META_CHAIN: int = 2000;
+
+// Weak table modes.
+con[exp] WEAK_NONE: int = 0;
+con[exp] WEAK_K: int = 1;
+con[exp] WEAK_V: int = 2;
+con[exp] WEAK_KV: int = 3;
+
+// Thread / coroutine modes.
+con[exp] THREAD_SUSPENDED: int = 0;
+con[exp] THREAD_RUNNING: int = 1;
+con[exp] THREAD_NORMAL: int = 2;
+con[exp] THREAD_DEAD: int = 3;
+
+// Frame kinds on a thread's call stack.
+con[exp] FRAME_LUA: int = 0;
+con[exp] FRAME_NATIVE: int = 1;
+con[exp] FRAME_PCALL: int = 2;
+con[exp] FRAME_XPCALL: int = 3;
+con[exp] FRAME_META_CONT: int = 4;
+con[exp] FRAME_CLOSE_CONT: int = 5;
+con[exp] FRAME_FOR_CONT: int = 6;
+con[exp] FRAME_GSUB_CONT: int = 7;
+con[exp] FRAME_SORT_CONT: int = 8;
+con[exp] FRAME_RESUME_CONT: int = 9;
+con[exp] FRAME_IMPORT_CONT: int = 10;
+con[exp] FRAME_HOOK_CONT: int = 11;
+con[exp] FRAME_FORMAT_CONT: int = 12;
+con[exp] FRAME_PRINT_CONT: int = 13;
+con[exp] FRAME_REQUIRE_CONT: int = 14;
+
+con[exp] SHORT_STR_MAX: int = 40;
+
+// UserData kinds.
+con[exp] UD_CUSTOM: int = 0;
+con[exp] UD_FILE: int = 1;
+con[exp] UD_PIPE: int = 2;
+con[exp] UD_UPVAL_ID: int = 3;
+con[exp] UD_FUNC_CURSOR: int = 4;
+
+// GC request codes for collectgarbage().
+con[exp] GC_REQ_NONE: int = 0;
+con[exp] GC_REQ_COLLECT: int = 1;
+con[exp] GC_REQ_STOP: int = 2;
+con[exp] GC_REQ_RESTART: int = 3;
+con[exp] GC_REQ_STEP: int = 4;
+
+typ[exp] LuaString: rec = {
+    alive: bol,
+    marked: bol,
+    pinned: bol,
+    hash: int,
+    bytes: vec[u8],
+    next_bucket: int,
+};
+
+typ[exp] TableEntry: rec = {
+    alive: bol,
+    hash: int,
+    key: value::Value,
+    value: value::Value,
+    next_bucket: int,
+};
+
+typ[exp] LuaTable: rec = {
+    alive: bol,
+    marked: bol,
+    readonly: bol,
+    intercept_all: bol,
+    finalized: bol,
+    weak_mode: int,
+    metatable: int,
+    array: vec[value::Value],
+    entries: vec[TableEntry],
+    free_entries: vec[int],
+    buckets: vec[int],
+    map_count: int,
+};
+
+typ[exp] Proto: rec = {
+    alive: bol,
+    marked: bol,
+    source: str,
+    line_defined: int,
+    last_line_defined: int,
+    num_params: int,
+    is_vararg: bol,
+    stack_size: int,
+    code: vec[value::Op],
+    lines: vec[int],
+    constants: vec[value::Constant],
+    upvalues: vec[value::UpValDesc],
+    protos: vec[int],
+    debug_locals: vec[value::DebugLocal],
+};
+
+typ[exp] UpValue: rec = {
+    alive: bol,
+    marked: bol,
+    is_open: bol,
+    thread_id: int,
+    stack_idx: int,
+    closed: value::Value,
+};
+
+typ[exp] Closure: rec = {
+    alive: bol,
+    marked: bol,
+    proto_id: int,
+    upvalues: vec[int],
+};
+
+typ[exp] NativeCb: rec = {
+    alive: bol,
+    marked: bol,
+    kind: int,
+    tag: int,
+    name: str,
+    upvalues: vec[value::Value],
+};
+
+typ[exp] TbcSlot: rec = {
+    stack_idx: int,
+    frame_depth: int,
+};
+
+typ[exp] CallFrame: rec = {
+    kind: int,
+    closure_id: int,
+    native_id: int,
+    base: int,
+    pc: int,
+    expected_results: int,
+    return_dest: int,
+    vararg_base: int,
+    vararg_count: int,
+    is_tail: bol,
+    // Continuation metadata for stackless metamethods, pcall, xpcall, gsub, sort, close, import.
+    cont_op: int,
+    cont_a: int,
+    cont_b: int,
+    cont_c: int,
+    cont_val: value::Value,
+    cont_val2: value::Value,
+    cont_str: str,
+    cont_list: vec[value::Value],
+    cont_ints: vec[int],
+    cont_bytes: vec[u8],
+};
+
+typ[exp] LuaThread: rec = {
+    alive: bol,
+    marked: bol,
+    status: int,
+    is_main: bol,
+    caller_thread: int,
+    max_call_depth: int,
+    stack: vec[value::Value],
+    frames: vec[CallFrame],
+    open_upvalues: vec[int],
+    tbc_slots: vec[TbcSlot],
+    has_err: bol,
+    last_err: value::LuaErr,
+};
+
+typ[exp] UserData: rec = {
+    alive: bol,
+    marked: bol,
+    finalized: bol,
+    kind: int,
+    metatable: int,
+    handle: int,
+    aux_int: int,
+    aux_bol: bol,
+    aux_str: str,
+    aux_vals: vec[value::Value],
+    uservalues: vec[value::Value],
+};
+
+typ[exp] FinalizerEntry: rec = {
+    is_userdata: bol,
+    obj_id: int,
+};
+
+typ[exp] RecordedDecl: rec = {
+    name: str,
+    args: vec[value::Value],
+};
+
+typ[exp] Vm: rec = {
+    // Object arenas and free lists.
+    strings: vec[LuaString],
+    free_strings: vec[int],
+    str_buckets: vec[int],
+    str_count: int,
+
+    tables: vec[LuaTable],
+    free_tables: vec[int],
+
+    protos: vec[Proto],
+    free_protos: vec[int],
+
+    upvalues: vec[UpValue],
+    free_upvalues: vec[int],
+
+    closures: vec[Closure],
+    free_closures: vec[int],
+
+    callbacks: vec[NativeCb],
+    free_callbacks: vec[int],
+
+    threads: vec[LuaThread],
+    free_threads: vec[int],
+
+    userdata: vec[UserData],
+    free_userdata: vec[int],
+
+    // Well-known roots.
+    globals_table: int,
+    registry_table: int,
+    string_mt: int,
+    file_mt: int,
+    meta_str_ids: vec[int],
+    main_thread: int,
+    current_thread: int,
+
+    // GC & memory accounting.
+    gc_running: bol,
+    gc_request: int,
+    gc_threshold: int,
+    mem_bytes: int,
+    mem_base_bytes: int,
+    memory_limit: int,
+    finalizers: vec[FinalizerEntry],
+    pending_finalizers: vec[FinalizerEntry],
+    gc_roots: vec[value::Value],
+
+    // Execution limits & configuration.
+    fuel_enabled: bol,
+    fuel_remaining: int,
+    fuel_limit: int,
+    fuel_interrupted: bol,
+    max_call_depth: int,
+    debug_locals: bol,
+    functional: bol,
+    warnings_on: bol,
+
+    // Debug hook state.
+    hook_func: value::Value,
+    hook_line: bol,
+    hook_count: int,
+    hook_countdown: int,
+    hook_last_depth: int,
+    hook_last_line: int,
+    hook_suppress_depth: int,
+
+    // I/O default handles (0 = stdin, 1 = stdout, 2 = stderr, >= 3 = userdata id).
+    default_input_ud: int,
+    default_output_ud: int,
+    start_time_ns: int,
+    rng_state: int,
+    rng_state2: int,
+
+    // Output capture for testing / print hook.
+    capture_output: bol,
+    stdout_buf: str,
+    stderr_buf: str,
+
+    // Functional mode state (root confinement, imports, recorded API, tracked files).
+    func_root: str,
+    func_import_cache: map[str, value::Value],
+    func_import_active: vec[str],
+    func_import_stack: vec[str],
+    func_files: map[str, str],
+    func_declarations: vec[RecordedDecl],
+    func_lib_table: int,
+    func_next_fn: int,
+};
+
+fun[exp] default_frame(): CallFrame = {
+    return {
+        kind = FRAME_LUA,
+        closure_id = -1,
+        native_id = -1,
+        base = 0,
+        pc = 0,
+        expected_results = 0,
+        return_dest = 0,
+        vararg_base = 0,
+        vararg_count = 0,
+        is_tail = false,
+        cont_op = 0,
+        cont_a = 0,
+        cont_b = 0,
+        cont_c = 0,
+        cont_val = value::Value::Nil,
+        cont_val2 = value::Value::Nil,
+        cont_str = "",
+        cont_list = {},
+        cont_ints = {},
+        cont_bytes = {},
+    };
+};
+
+// Charge heap bytes (positive or negative) to VM accounting.
+pro[exp] charge_mem(vm[mut, bor]: Vm, delta: int): non = {
+    vm.mem_bytes = vm.mem_bytes + delta;
+    if (vm.mem_bytes < 0) { vm.mem_bytes = 0; };
+    return;
+};
+
+fun[exp] bucket_index(hash: int, bucket_len: int): int = {
+    if (bucket_len <= 0) { return 0; };
+    return .bit_and(hash, bucket_len - 1);
+};
+
+pro rehash_strings(vm[mut, bor]: Vm, new_cap: int): non = {
+    var[mut] buckets: vec[int] = {};
+    buckets.reserve(new_cap);
+    var[mut] i: int = 0;
+    while (i < new_cap) {
+        buckets.push(-1);
+        i = i + 1;
+    };
+    var total: int = .len(vm.strings);
+    i = 0;
+    while (i < total) {
+        if (vm.strings[i].alive and .len(vm.strings[i].bytes) <= SHORT_STR_MAX) {
+            var bi: int = bucket_index(vm.strings[i].hash, new_cap);
+            vm.strings[i].next_bucket = buckets[bi];
+            buckets[bi] = i;
+        };
+        i = i + 1;
+    };
+    vm.str_buckets = [mov]buckets;
+    return;
+};
+
+// Look up an already-interned string without mutating the VM; returns -1 if absent.
+fun[exp] lookup_interned_str(vm[bor]: Vm, s: str): int = {
+    var blen: int = .len(vm.str_buckets);
+    if (blen == 0) { return -1; };
+    var bytes: vec[u8] = .str_bytes(s);
+    var h: int = .hash_bytes(bytes);
+    var bi: int = bucket_index(h, blen);
+    var[mut] cur: int = vm.str_buckets[bi];
+    while (cur >= 0) {
+        if (vm.strings[cur].hash == h and value::bytes_eq([bor]vm.strings[cur].bytes, [bor]bytes)) {
+            return cur;
+        };
+        cur = vm.strings[cur].next_bucket;
+    };
+    return -1;
+};
+
+// Intern short byte vectors (<= 40 bytes) or allocate a distinct long string, returning StrId.
+pro[exp] intern_bytes(vm[mut, bor]: Vm, bytes: vec[u8]): int = {
+    var byte_len: int = .len(bytes);
+    var is_short: bol = byte_len <= SHORT_STR_MAX;
+    var h: int = .hash_bytes(bytes);
+    var blen: int = .len(vm.str_buckets);
+    if (is_short and blen > 0) {
+        var bi: int = bucket_index(h, blen);
+        var[mut] cur: int = vm.str_buckets[bi];
+        while (cur >= 0) {
+            if (vm.strings[cur].hash == h and value::bytes_eq([bor]vm.strings[cur].bytes, [bor]bytes)) {
+                return cur;
+            };
+            cur = vm.strings[cur].next_bucket;
+        };
+    };
+    if (is_short and (blen == 0 or (vm.str_count + 1) * 4 >= blen * 3)) {
+        var[mut] next_cap: int = 64;
+        if (blen > 0) { next_cap = blen * 2; };
+        rehash_strings(vm, next_cap);
+    };
+    var[mut] id: int = -1;
+    var flen: int = .len(vm.free_strings);
+    if (flen > 0) {
+        id = vm.free_strings[flen - 1];
+        vm.free_strings.pop();
+        vm.strings[id] = {
+            alive = true,
+            marked = false,
+            pinned = false,
+            hash = h,
+            bytes = [mov]bytes,
+            next_bucket = -1,
+        };
+    } else {
+        id = .len(vm.strings);
+        vm.strings.push({
+            alive = true,
+            marked = false,
+            pinned = false,
+            hash = h,
+            bytes = [mov]bytes,
+            next_bucket = -1,
+        });
+    };
+    if (is_short) {
+        var bi2: int = bucket_index(h, .len(vm.str_buckets));
+        vm.strings[id].next_bucket = vm.str_buckets[bi2];
+        vm.str_buckets[bi2] = id;
+        vm.str_count = vm.str_count + 1;
+    };
+    charge_mem(vm, 32 + byte_len);
+    return id;
+};
+
+pro[exp] intern_str(vm[mut, bor]: Vm, s: str): int = {
+    return intern_bytes(vm, .str_bytes(s));
+};
+
+fun[exp] str_len(vm[bor]: Vm, id: int): int = {
+    return .len(vm.strings[id].bytes);
+};
+
+fun[exp] str_to_str(vm[bor]: Vm, id: int): str = {
+    return value::bytes_to_str_lossy([bor]vm.strings[id].bytes);
+};
+
+fun[exp] str_eq(vm[bor]: Vm, a: int, b: int): bol = {
+    if (a == b) { return true; };
+    if (vm.strings[a].hash != vm.strings[b].hash) { return false; };
+    return value::bytes_eq([bor]vm.strings[a].bytes, [bor]vm.strings[b].bytes);
+};
+
+fun[exp] rawequal_val(vm[bor]: Vm, a[bor]: value::Value, b[bor]: value::Value): bol = {
+    when(a) {
+        is(value::Value::Str(sa)) {
+            when(b) {
+                is(value::Value::Str(sb)) { return str_eq(vm, sa, sb); }
+                * { return false; }
+            };
+        }
+        * { return value::rawequal_scalar(a, b); }
+    };
+};
+
+fun[exp] str_eq_bytes(vm[bor]: Vm, id: int, other[bor]: vec[u8]): bol = {
+    return value::bytes_eq([bor]vm.strings[id].bytes, other);
+};
+
+fun[exp] str_cmp(vm[bor]: Vm, a: int, b: int): int = {
+    if (a == b) { return 0; };
+    return value::bytes_cmp([bor]vm.strings[a].bytes, [bor]vm.strings[b].bytes);
+};
+
+// Construct an empty initialized VM arena with globals, registry, and metamethod names.
+pro[exp] new_vm(): Vm = {
+    var[mut] vm: Vm = {
+        strings = {},
+        free_strings = {},
+        str_buckets = {},
+        str_count = 0,
+        tables = {},
+        free_tables = {},
+        protos = {},
+        free_protos = {},
+        upvalues = {},
+        free_upvalues = {},
+        closures = {},
+        free_closures = {},
+        callbacks = {},
+        free_callbacks = {},
+        threads = {},
+        free_threads = {},
+        userdata = {},
+        free_userdata = {},
+        globals_table = -1,
+        registry_table = -1,
+        string_mt = -1,
+        file_mt = -1,
+        meta_str_ids = {},
+        main_thread = -1,
+        current_thread = -1,
+        gc_running = true,
+        gc_request = GC_REQ_NONE,
+        gc_threshold = 262144,
+        mem_bytes = 0,
+        mem_base_bytes = 0,
+        memory_limit = 0,
+        finalizers = {},
+        pending_finalizers = {},
+        gc_roots = {},
+        fuel_enabled = false,
+        fuel_remaining = 0,
+        fuel_limit = 0,
+        fuel_interrupted = false,
+        max_call_depth = DEFAULT_MAX_CALL_DEPTH,
+        debug_locals = true,
+        functional = false,
+        warnings_on = false,
+        hook_func = value::Value::Nil,
+        hook_line = false,
+        hook_count = 0,
+        hook_countdown = 0,
+        hook_last_depth = -1,
+        hook_last_line = -1,
+        hook_suppress_depth = -1,
+        default_input_ud = -1,
+        default_output_ud = -1,
+        start_time_ns = .mono_ns(),
+        rng_state = 88172645463325252,
+        rng_state2 = 362436069,
+        capture_output = false,
+        stdout_buf = "",
+        stderr_buf = "",
+        func_root = "",
+        func_import_cache = {},
+        func_import_active = {},
+        func_import_stack = {},
+        func_files = {},
+        func_declarations = {},
+        func_lib_table = -1,
+        func_next_fn = -1,
+    };
+    // Pre-intern and pin all 29 metamethod names.
+    var[mut] mm: int = 0;
+    while (mm < value::MM_COUNT) {
+        var sid: int = intern_str([mut, bor]vm, value::meta_name(mm));
+        vm.strings[sid].pinned = true;
+        vm.meta_str_ids.push(sid);
+        mm = mm + 1;
+    };
+    vm.globals_table = table_new([mut, bor]vm, 0, 32);
+    vm.registry_table = table_new([mut, bor]vm, 2, 8);
+    vm.string_mt = table_new([mut, bor]vm, 0, 4);
+    vm.file_mt = table_new([mut, bor]vm, 0, 8);
+    var reg_id: int = vm.registry_table;
+    var glob_id: int = vm.globals_table;
+    if (check(table_raw_set([mut, bor]vm, reg_id, value::Value::Int(2), value::Value::Table(glob_id)))) {};
+    var g_key: int = intern_str([mut, bor]vm, "_G");
+    if (check(table_raw_set([mut, bor]vm, glob_id, value::Value::Str(g_key), value::Value::Table(glob_id)))) {};
+    vm.main_thread = thread_new([mut, bor]vm, true);
+    vm.current_thread = vm.main_thread;
+    vm.mem_base_bytes = vm.mem_bytes;
+    return vm;
+};

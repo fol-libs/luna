@@ -1,0 +1,633 @@
+// Cycle-detecting mark-and-sweep GC with multi-pass ephemerons and __gc finalizer resurrection.
+
+fun gc_is_value_marked(vm[bor]: Vm, v[bor]: value::Value): bol = {
+    when(v) {
+        is(value::Value::Nil) { return true; }
+        is(value::Value::Bool(_)) { return true; }
+        is(value::Value::Int(_)) { return true; }
+        is(value::Value::Float(_)) { return true; }
+        // Lua 5.4 §2.5.4: strings are values and never cleared from weak tables.
+        is(value::Value::Str(_)) { return true; }
+        is(value::Value::Table(id)) { return vm.tables[id].marked; }
+        is(value::Value::Closure(id)) { return vm.closures[id].marked; }
+        is(value::Value::Native(id)) { return vm.callbacks[id].marked; }
+        is(value::Value::Thread(id)) { return vm.threads[id].marked; }
+        is(value::Value::UserData(id)) { return vm.userdata[id].marked; }
+    };
+};
+
+pro gc_push_value(vm[mut, bor]: Vm, work[mut, bor]: vec[value::Value], v: value::Value): non = {
+    when([bor]v) {
+        is(value::Value::Str(id)) {
+            if (id >= 0 and id < .len(vm.strings) and vm.strings[id].alive) {
+                vm.strings[id].marked = true;
+            };
+        }
+        is(value::Value::Table(id)) {
+            if (id >= 0 and id < .len(vm.tables) and vm.tables[id].alive and not vm.tables[id].marked) {
+                vm.tables[id].marked = true;
+                work.push(v);
+            };
+        }
+        is(value::Value::Closure(id)) {
+            if (id >= 0 and id < .len(vm.closures) and vm.closures[id].alive and not vm.closures[id].marked) {
+                vm.closures[id].marked = true;
+                work.push(v);
+            };
+        }
+        is(value::Value::Native(id)) {
+            if (id >= 0 and id < .len(vm.callbacks) and vm.callbacks[id].alive and not vm.callbacks[id].marked) {
+                vm.callbacks[id].marked = true;
+                work.push(v);
+            };
+        }
+        is(value::Value::Thread(id)) {
+            if (id >= 0 and id < .len(vm.threads) and vm.threads[id].alive and not vm.threads[id].marked) {
+                vm.threads[id].marked = true;
+                work.push(v);
+            };
+        }
+        is(value::Value::UserData(id)) {
+            if (id >= 0 and id < .len(vm.userdata) and vm.userdata[id].alive and not vm.userdata[id].marked) {
+                vm.userdata[id].marked = true;
+                work.push(v);
+            };
+        }
+        * {}
+    };
+    return;
+};
+
+pro gc_mark_proto(vm[mut, bor]: Vm, work[mut, bor]: vec[value::Value], pid: int): non = {
+    if (pid < 0 or pid >= .len(vm.protos) or not vm.protos[pid].alive or vm.protos[pid].marked) {
+        return;
+    };
+    vm.protos[pid].marked = true;
+    var cn: int = .len(vm.protos[pid].constants);
+    var[mut] i: int = 0;
+    while (i < cn) {
+        var cv: value::Value = value::const_to_value([bor]vm.protos[pid].constants[i]);
+        gc_push_value(vm, work, cv);
+        i = i + 1;
+    };
+    var pn: int = .len(vm.protos[pid].protos);
+    i = 0;
+    while (i < pn) {
+        var child: int = vm.protos[pid].protos[i];
+        gc_mark_proto(vm, work, child);
+        i = i + 1;
+    };
+    return;
+};
+
+pro gc_mark_upvalue(vm[mut, bor]: Vm, work[mut, bor]: vec[value::Value], uid: int): non = {
+    if (uid < 0 or uid >= .len(vm.upvalues) or not vm.upvalues[uid].alive or vm.upvalues[uid].marked) {
+        return;
+    };
+    vm.upvalues[uid].marked = true;
+    if (not vm.upvalues[uid].is_open) {
+        var cv: value::Value = vm.upvalues[uid].closed;
+        gc_push_value(vm, work, cv);
+    } else {
+        var utid: int = vm.upvalues[uid].thread_id;
+        var sidx: int = vm.upvalues[uid].stack_idx;
+        if (utid >= 0 and utid < .len(vm.threads) and vm.threads[utid].alive and sidx >= 0 and sidx < .len(vm.threads[utid].stack)) {
+            var sv: value::Value = vm.threads[utid].stack[sidx];
+            gc_push_value(vm, work, sv);
+        };
+    };
+    return;
+};
+
+pro gc_drain_worklist(vm[mut, bor]: Vm, work[mut, bor]: vec[value::Value]): non = {
+    while (.len(work) > 0) {
+        var cur: value::Value = work[.len(work) - 1];
+        work.pop();
+        when([bor]cur) {
+            is(value::Value::Table(tid)) {
+                var mt: int = vm.tables[tid].metatable;
+                if (mt >= 0) { gc_push_value(vm, work, value::Value::Table(mt)); };
+                var wmode: int = vm.tables[tid].weak_mode;
+                if (wmode == WEAK_NONE) {
+                    var alen: int = .len(vm.tables[tid].array);
+                    var[mut] i: int = 0;
+                    while (i < alen) {
+                        var av: value::Value = vm.tables[tid].array[i];
+                        gc_push_value(vm, work, av);
+                        i = i + 1;
+                    };
+                    var elen: int = .len(vm.tables[tid].entries);
+                    i = 0;
+                    while (i < elen) {
+                        if (vm.tables[tid].entries[i].alive) {
+                            var ek: value::Value = vm.tables[tid].entries[i].key;
+                            var ev: value::Value = vm.tables[tid].entries[i].value;
+                            gc_push_value(vm, work, ek);
+                            gc_push_value(vm, work, ev);
+                        };
+                        i = i + 1;
+                    };
+                } else if (wmode == WEAK_V) {
+                    // Weak values, strong keys: mark keys and mark string values.
+                    var elen: int = .len(vm.tables[tid].entries);
+                    var[mut] i: int = 0;
+                    while (i < elen) {
+                        if (vm.tables[tid].entries[i].alive) {
+                            var ek: value::Value = vm.tables[tid].entries[i].key;
+                            var ev: value::Value = vm.tables[tid].entries[i].value;
+                            gc_push_value(vm, work, ek);
+                            when([bor]ev) {
+                                is(value::Value::Str(_)) { gc_push_value(vm, work, ev); }
+                                * {}
+                            };
+                        };
+                        i = i + 1;
+                    };
+                } else {
+                    // WEAK_K or WEAK_KV: keep string keys/values marked; ephemeron pass handles WEAK_K values.
+                    var elen: int = .len(vm.tables[tid].entries);
+                    var[mut] i: int = 0;
+                    while (i < elen) {
+                        if (vm.tables[tid].entries[i].alive) {
+                            var ek: value::Value = vm.tables[tid].entries[i].key;
+                            var ev: value::Value = vm.tables[tid].entries[i].value;
+                            when([bor]ek) {
+                                is(value::Value::Str(_)) { gc_push_value(vm, work, ek); }
+                                * {}
+                            };
+                            when([bor]ev) {
+                                is(value::Value::Str(_)) { gc_push_value(vm, work, ev); }
+                                * {}
+                            };
+                        };
+                        i = i + 1;
+                    };
+                };
+            }
+            is(value::Value::Closure(cid)) {
+                var pid: int = vm.closures[cid].proto_id;
+                gc_mark_proto(vm, work, pid);
+                var un: int = .len(vm.closures[cid].upvalues);
+                var[mut] i: int = 0;
+                while (i < un) {
+                    var uid: int = vm.closures[cid].upvalues[i];
+                    gc_mark_upvalue(vm, work, uid);
+                    i = i + 1;
+                };
+            }
+            is(value::Value::Native(nid)) {
+                var un: int = .len(vm.callbacks[nid].upvalues);
+                var[mut] i: int = 0;
+                while (i < un) {
+                    var uv: value::Value = vm.callbacks[nid].upvalues[i];
+                    gc_push_value(vm, work, uv);
+                    i = i + 1;
+                };
+            }
+            is(value::Value::Thread(tid)) {
+                var slen: int = .len(vm.threads[tid].stack);
+                var[mut] i: int = 0;
+                while (i < slen) {
+                    var sv: value::Value = vm.threads[tid].stack[i];
+                    gc_push_value(vm, work, sv);
+                    i = i + 1;
+                };
+                var flen: int = .len(vm.threads[tid].frames);
+                i = 0;
+                while (i < flen) {
+                    var cid: int = vm.threads[tid].frames[i].closure_id;
+                    if (cid >= 0) { gc_push_value(vm, work, value::Value::Closure(cid)); };
+                    var nid: int = vm.threads[tid].frames[i].native_id;
+                    if (nid >= 0) { gc_push_value(vm, work, value::Value::Native(nid)); };
+                    var cv1: value::Value = vm.threads[tid].frames[i].cont_val;
+                    var cv2: value::Value = vm.threads[tid].frames[i].cont_val2;
+                    gc_push_value(vm, work, cv1);
+                    gc_push_value(vm, work, cv2);
+                    var clen: int = .len(vm.threads[tid].frames[i].cont_list);
+                    var[mut] j: int = 0;
+                    while (j < clen) {
+                        var lv: value::Value = vm.threads[tid].frames[i].cont_list[j];
+                        gc_push_value(vm, work, lv);
+                        j = j + 1;
+                    };
+                    i = i + 1;
+                };
+                var olen: int = .len(vm.threads[tid].open_upvalues);
+                i = 0;
+                while (i < olen) {
+                    var uid: int = vm.threads[tid].open_upvalues[i];
+                    gc_mark_upvalue(vm, work, uid);
+                    i = i + 1;
+                };
+                if (vm.threads[tid].has_err) {
+                    var ev: value::Value = vm.threads[tid].last_err.val;
+                    gc_push_value(vm, work, ev);
+                };
+            }
+            is(value::Value::UserData(uid)) {
+                var mt: int = vm.userdata[uid].metatable;
+                if (mt >= 0) { gc_push_value(vm, work, value::Value::Table(mt)); };
+                if (vm.userdata[uid].kind == UD_UPVAL_ID) {
+                    var upid: int = vm.userdata[uid].handle;
+                    gc_mark_upvalue(vm, work, upid);
+                };
+                var alen: int = .len(vm.userdata[uid].aux_vals);
+                var[mut] i: int = 0;
+                while (i < alen) {
+                    var av: value::Value = vm.userdata[uid].aux_vals[i];
+                    gc_push_value(vm, work, av);
+                    i = i + 1;
+                };
+                var ulen: int = .len(vm.userdata[uid].uservalues);
+                i = 0;
+                while (i < ulen) {
+                    var uv: value::Value = vm.userdata[uid].uservalues[i];
+                    gc_push_value(vm, work, uv);
+                    i = i + 1;
+                };
+            }
+            * {}
+        };
+    };
+    return;
+};
+
+// Ephemeron fixed-point pass for weak-key tables ("k").
+pro gc_propagate_ephemerons(vm[mut, bor]: Vm, work[mut, bor]: vec[value::Value]): non = {
+    var[mut] changed: bol = true;
+    while (changed) {
+        changed = false;
+        var tlen: int = .len(vm.tables);
+        var[mut] tid: int = 0;
+        while (tid < tlen) {
+            if (vm.tables[tid].alive and vm.tables[tid].marked and vm.tables[tid].weak_mode == WEAK_K) {
+                var elen: int = .len(vm.tables[tid].entries);
+                var[mut] i: int = 0;
+                while (i < elen) {
+                    if (vm.tables[tid].entries[i].alive) {
+                        var ek: value::Value = vm.tables[tid].entries[i].key;
+                        if (gc_is_value_marked([bor]vm, [bor]ek)) {
+                            var ev: value::Value = vm.tables[tid].entries[i].value;
+                            if (not gc_is_value_marked([bor]vm, [bor]ev)) {
+                                gc_push_value(vm, work, ev);
+                                changed = true;
+                            };
+                        };
+                    };
+                    i = i + 1;
+                };
+            };
+            tid = tid + 1;
+        };
+        if (changed) {
+            gc_drain_worklist(vm, work);
+        };
+    };
+    return;
+};
+
+// Clear dead entries from weak tables and purge dead keys from hash buckets.
+pro gc_clear_weak_tables(vm[mut, bor]: Vm, clear_vals: bol, clear_keys: bol): non = {
+    var tlen: int = .len(vm.tables);
+    var[mut] tid: int = 0;
+    while (tid < tlen) {
+        if (vm.tables[tid].alive and vm.tables[tid].marked and vm.tables[tid].weak_mode != WEAK_NONE) {
+            var wmode: int = vm.tables[tid].weak_mode;
+            var elen: int = .len(vm.tables[tid].entries);
+            var[mut] dropped_any: bol = false;
+            var[mut] i: int = 0;
+            while (i < elen) {
+                if (vm.tables[tid].entries[i].alive) {
+                    var ek: value::Value = vm.tables[tid].entries[i].key;
+                    var ev: value::Value = vm.tables[tid].entries[i].value;
+                    var[mut] drop_entry: bol = false;
+                    if (clear_keys and (wmode == WEAK_K or wmode == WEAK_KV) and not gc_is_value_marked([bor]vm, [bor]ek)) {
+                        drop_entry = true;
+                    };
+                    if (clear_vals and (wmode == WEAK_V or wmode == WEAK_KV) and not gc_is_value_marked([bor]vm, [bor]ev)) {
+                        drop_entry = true;
+                    };
+                    if (drop_entry) {
+                        vm.tables[tid].entries[i].alive = false;
+                        vm.tables[tid].entries[i].key = value::Value::Nil;
+                        vm.tables[tid].entries[i].value = value::Value::Nil;
+                        vm.tables[tid].map_count = vm.tables[tid].map_count - 1;
+                        dropped_any = true;
+                    };
+                };
+                i = i + 1;
+            };
+            if (dropped_any and .len(vm.tables[tid].buckets) > 0) {
+                var bcap: int = .len(vm.tables[tid].buckets);
+                table_rehash_map(vm, tid, bcap);
+            };
+        };
+        tid = tid + 1;
+    };
+    return;
+};
+
+// Run a complete mark-ephemeron-finalize-sweep garbage collection cycle.
+pro[exp] gc_collect(vm[mut, bor]: Vm): non = {
+    // 1. Reset mark bits across all pools.
+    var[mut] i: int = 0;
+    while (i < .len(vm.strings)) { vm.strings[i].marked = vm.strings[i].pinned; i = i + 1; };
+    i = 0;
+    while (i < .len(vm.tables)) { vm.tables[i].marked = false; i = i + 1; };
+    i = 0;
+    while (i < .len(vm.protos)) { vm.protos[i].marked = false; i = i + 1; };
+    i = 0;
+    while (i < .len(vm.upvalues)) { vm.upvalues[i].marked = false; i = i + 1; };
+    i = 0;
+    while (i < .len(vm.closures)) { vm.closures[i].marked = false; i = i + 1; };
+    i = 0;
+    while (i < .len(vm.callbacks)) { vm.callbacks[i].marked = false; i = i + 1; };
+    i = 0;
+    while (i < .len(vm.threads)) { vm.threads[i].marked = false; i = i + 1; };
+    i = 0;
+    while (i < .len(vm.userdata)) { vm.userdata[i].marked = false; i = i + 1; };
+
+    // 2. Mark all roots.
+    var[mut] work: vec[value::Value] = {};
+    var r_glob: int = vm.globals_table;
+    var r_reg: int = vm.registry_table;
+    var r_smt: int = vm.string_mt;
+    var r_fmt: int = vm.file_mt;
+    var r_flib: int = vm.func_lib_table;
+    var r_fnext: int = vm.func_next_fn;
+    var r_mth: int = vm.main_thread;
+    var r_cth: int = vm.current_thread;
+    var r_din: int = vm.default_input_ud;
+    var r_dout: int = vm.default_output_ud;
+    if (r_glob >= 0) { gc_push_value(vm, [mut, bor]work, value::Value::Table(r_glob)); };
+    if (r_reg >= 0) { gc_push_value(vm, [mut, bor]work, value::Value::Table(r_reg)); };
+    if (r_smt >= 0) { gc_push_value(vm, [mut, bor]work, value::Value::Table(r_smt)); };
+    if (r_fmt >= 0) { gc_push_value(vm, [mut, bor]work, value::Value::Table(r_fmt)); };
+    if (r_flib >= 0) { gc_push_value(vm, [mut, bor]work, value::Value::Table(r_flib)); };
+    if (r_fnext >= 0) { gc_push_value(vm, [mut, bor]work, value::Value::Native(r_fnext)); };
+    if (r_mth >= 0) { gc_push_value(vm, [mut, bor]work, value::Value::Thread(r_mth)); };
+    if (r_cth >= 0) { gc_push_value(vm, [mut, bor]work, value::Value::Thread(r_cth)); };
+    if (r_din >= 0) { gc_push_value(vm, [mut, bor]work, value::Value::UserData(r_din)); };
+    if (r_dout >= 0) { gc_push_value(vm, [mut, bor]work, value::Value::UserData(r_dout)); };
+    var hook_v: value::Value = vm.hook_func;
+    gc_push_value(vm, [mut, bor]work, hook_v);
+    i = 0;
+    while (i < .len(vm.gc_roots)) {
+        var rv: value::Value = vm.gc_roots[i];
+        gc_push_value(vm, [mut, bor]work, rv);
+        i = i + 1;
+    };
+    // Root functional import cache & recorded declarations.
+    var cache_vals: vec[value::Value] = vm.func_import_cache.values();
+    i = 0;
+    while (i < .len(cache_vals)) {
+        gc_push_value(vm, [mut, bor]work, cache_vals[i]);
+        i = i + 1;
+    };
+    i = 0;
+    while (i < .len(vm.func_declarations)) {
+        var an: int = .len(vm.func_declarations[i].args);
+        var[mut] j: int = 0;
+        while (j < an) {
+            var dv: value::Value = vm.func_declarations[i].args[j];
+            gc_push_value(vm, [mut, bor]work, dv);
+            j = j + 1;
+        };
+        i = i + 1;
+    };
+    // Root already-pending finalizers.
+    i = 0;
+    while (i < .len(vm.pending_finalizers)) {
+        var pf_ud: bol = vm.pending_finalizers[i].is_userdata;
+        var pf_id: int = vm.pending_finalizers[i].obj_id;
+        if (pf_ud) {
+            gc_push_value(vm, [mut, bor]work, value::Value::UserData(pf_id));
+        } else {
+            gc_push_value(vm, [mut, bor]work, value::Value::Table(pf_id));
+        };
+        i = i + 1;
+    };
+
+    gc_drain_worklist(vm, [mut, bor]work);
+    gc_propagate_ephemerons(vm, [mut, bor]work);
+
+    // Clear weak-value entries before finalizer resurrection per Lua 5.4.
+    gc_clear_weak_tables(vm, true, false);
+
+    // 3. Separate unreachable objects with __gc finalizers (reverse registration order) and resurrect them.
+    var[mut] kept_fins: vec[FinalizerEntry] = {};
+    var[mut] newly_pending: vec[FinalizerEntry] = {};
+    i = 0;
+    while (i < .len(vm.finalizers)) {
+        var fe: FinalizerEntry = vm.finalizers[i];
+        var[mut] alive_and_unmarked: bol = false;
+        if (fe.is_userdata) {
+            if (fe.obj_id >= 0 and fe.obj_id < .len(vm.userdata) and vm.userdata[fe.obj_id].alive) {
+                if (not vm.userdata[fe.obj_id].marked) {
+                    alive_and_unmarked = true;
+                    vm.userdata[fe.obj_id].finalized = true;
+                } else {
+                    kept_fins.push(fe);
+                };
+            };
+        } else {
+            if (fe.obj_id >= 0 and fe.obj_id < .len(vm.tables) and vm.tables[fe.obj_id].alive) {
+                if (not vm.tables[fe.obj_id].marked) {
+                    alive_and_unmarked = true;
+                    vm.tables[fe.obj_id].finalized = true;
+                } else {
+                    kept_fins.push(fe);
+                };
+            };
+        };
+        if (alive_and_unmarked) {
+            newly_pending.push(fe);
+        };
+        i = i + 1;
+    };
+    vm.finalizers = [mov]kept_fins;
+    // Push newly pending finalizers in registration order (popped LIFO by VM for reverse order).
+    var[mut] k: int = 0;
+    while (k < .len(newly_pending)) {
+        var fe: FinalizerEntry = newly_pending[k];
+        vm.pending_finalizers.push(fe);
+        if (fe.is_userdata) {
+            gc_push_value(vm, [mut, bor]work, value::Value::UserData(fe.obj_id));
+        } else {
+            gc_push_value(vm, [mut, bor]work, value::Value::Table(fe.obj_id));
+        };
+        k = k + 1;
+    };
+    if (.len(work) > 0) {
+        gc_drain_worklist(vm, [mut, bor]work);
+        gc_propagate_ephemerons(vm, [mut, bor]work);
+    };
+
+    // 4. Clear remaining weak-key entries after finalizer resurrection.
+    gc_clear_weak_tables(vm, false, true);
+
+    // 5. Sweep dead objects across all arenas and recompute memory usage.
+    var[mut] live_bytes: int = 0;
+
+    i = 0;
+    var[mut] str_rebuilt: bol = false;
+    while (i < .len(vm.strings)) {
+        if (vm.strings[i].alive) {
+            if (vm.strings[i].marked) {
+                live_bytes = live_bytes + 32 + .len(vm.strings[i].bytes);
+            } else {
+                var was_short: bol = .len(vm.strings[i].bytes) <= SHORT_STR_MAX;
+                vm.strings[i].alive = false;
+                vm.strings[i].bytes.clear();
+                vm.free_strings.push(i);
+                if (was_short) {
+                    vm.str_count = vm.str_count - 1;
+                    str_rebuilt = true;
+                };
+            };
+        };
+        i = i + 1;
+    };
+    if (str_rebuilt and .len(vm.str_buckets) > 0) {
+        var bcap: int = .len(vm.str_buckets);
+        rehash_strings(vm, bcap);
+    };
+
+    i = 0;
+    while (i < .len(vm.tables)) {
+        if (vm.tables[i].alive) {
+            if (vm.tables[i].marked) {
+                live_bytes = live_bytes + 96 + .len(vm.tables[i].array) * 16 + vm.tables[i].map_count * 48;
+            } else {
+                vm.tables[i].alive = false;
+                vm.tables[i].array.clear();
+                vm.tables[i].entries.clear();
+                vm.tables[i].free_entries.clear();
+                vm.tables[i].buckets.clear();
+                vm.tables[i].map_count = 0;
+                vm.free_tables.push(i);
+            };
+        };
+        i = i + 1;
+    };
+
+    i = 0;
+    while (i < .len(vm.protos)) {
+        if (vm.protos[i].alive) {
+            if (vm.protos[i].marked) {
+                live_bytes = live_bytes + 128 + .len(vm.protos[i].code) * 24 + .len(vm.protos[i].constants) * 16;
+            } else {
+                vm.protos[i].alive = false;
+                vm.protos[i].code.clear();
+                vm.protos[i].constants.clear();
+                vm.protos[i].lines.clear();
+                vm.protos[i].debug_locals.clear();
+                vm.free_protos.push(i);
+            };
+        };
+        i = i + 1;
+    };
+
+    i = 0;
+    while (i < .len(vm.upvalues)) {
+        if (vm.upvalues[i].alive) {
+            if (vm.upvalues[i].marked) {
+                live_bytes = live_bytes + 32;
+            } else {
+                vm.upvalues[i].alive = false;
+                vm.upvalues[i].closed = value::Value::Nil;
+                vm.free_upvalues.push(i);
+            };
+        };
+        i = i + 1;
+    };
+
+    i = 0;
+    while (i < .len(vm.closures)) {
+        if (vm.closures[i].alive) {
+            if (vm.closures[i].marked) {
+                live_bytes = live_bytes + 48 + .len(vm.closures[i].upvalues) * 8;
+            } else {
+                vm.closures[i].alive = false;
+                vm.closures[i].upvalues.clear();
+                vm.free_closures.push(i);
+            };
+        };
+        i = i + 1;
+    };
+
+    i = 0;
+    while (i < .len(vm.callbacks)) {
+        if (vm.callbacks[i].alive) {
+            if (vm.callbacks[i].marked) {
+                live_bytes = live_bytes + 48;
+            } else {
+                vm.callbacks[i].alive = false;
+                vm.callbacks[i].upvalues.clear();
+                vm.free_callbacks.push(i);
+            };
+        };
+        i = i + 1;
+    };
+
+    i = 0;
+    while (i < .len(vm.threads)) {
+        if (vm.threads[i].alive) {
+            if (vm.threads[i].marked) {
+                live_bytes = live_bytes + 128 + .len(vm.threads[i].stack) * 16 + .len(vm.threads[i].frames) * 96;
+            } else {
+                close_upvalues_from(vm, i, 0);
+                vm.threads[i].alive = false;
+                vm.threads[i].stack.clear();
+                vm.threads[i].frames.clear();
+                vm.threads[i].open_upvalues.clear();
+                vm.threads[i].tbc_slots.clear();
+                vm.free_threads.push(i);
+            };
+        };
+        i = i + 1;
+    };
+
+    i = 0;
+    while (i < .len(vm.userdata)) {
+        if (vm.userdata[i].alive) {
+            if (vm.userdata[i].marked) {
+                live_bytes = live_bytes + 96 + .len(vm.userdata[i].uservalues) * 16;
+            } else {
+                // Close any leaked file handle on dead file userdata.
+                if (vm.userdata[i].kind == UD_FILE and vm.userdata[i].handle >= 0 and not vm.userdata[i].aux_bol) {
+                    std::fs::close(vm.userdata[i].handle);
+                };
+                vm.userdata[i].alive = false;
+                vm.userdata[i].aux_vals.clear();
+                vm.userdata[i].uservalues.clear();
+                vm.free_userdata.push(i);
+            };
+        };
+        i = i + 1;
+    };
+
+    vm.mem_bytes = live_bytes;
+    vm.gc_threshold = .max(262144, live_bytes * 2);
+    return;
+};
+
+// Enforce automatic GC pacing and optional hard memory ceiling.
+pro[exp] gc_maybe_collect(vm[mut, bor]: Vm): int / value::LuaErr = {
+    if (vm.gc_request == GC_REQ_COLLECT) {
+        vm.gc_request = GC_REQ_NONE;
+        gc_collect(vm);
+    } else if (vm.gc_request == GC_REQ_STEP) {
+        vm.gc_request = GC_REQ_NONE;
+        gc_collect(vm);
+    } else if (vm.gc_running and vm.mem_bytes >= vm.gc_threshold) {
+        gc_collect(vm);
+    };
+    if (vm.memory_limit > 0 and vm.mem_bytes - vm.mem_base_bytes > vm.memory_limit) {
+        gc_collect(vm);
+        if (vm.mem_bytes - vm.mem_base_bytes > vm.memory_limit) {
+            report value::make_err_memory(vm.memory_limit);
+        };
+    };
+    return 0;
+};

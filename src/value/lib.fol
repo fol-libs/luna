@@ -1,0 +1,330 @@
+// Core Lua 5.4 runtime values, constants, metamethod IDs, and error types.
+
+use std: pkg = {"std"};
+
+typ[exp] Value: ent = {
+    con Nil;
+    con Bool: bol;
+    con Int: int;
+    con Float: flt;
+    con Str: int;
+    con Table: int;
+    con Closure: int;
+    con Native: int;
+    con Thread: int;
+    con UserData: int;
+};
+
+typ[exp] Constant: ent = {
+    con Nil;
+    con Bool: bol;
+    con Int: int;
+    con Float: flt;
+    con Str: int;
+};
+
+con[exp] ERR_LUA: int = 0;
+con[exp] ERR_SYNTAX: int = 1;
+con[exp] ERR_EOF: int = 2;
+con[exp] ERR_FUEL: int = 3;
+con[exp] ERR_MEMORY: int = 4;
+con[exp] ERR_EXIT: int = 5;
+
+typ[exp] LuaErr: rec = {
+    kind: int,
+    val: Value,
+    msg: str,
+    chunk: str,
+    line: int,
+    exit_code: int,
+    trace: vec[str],
+};
+
+fun[exp] make_err_msg(msg: str): LuaErr = {
+    return {
+        kind = ERR_LUA,
+        val = Value::Nil,
+        msg = msg,
+        chunk = "",
+        line = 0,
+        exit_code = 1,
+        trace = {},
+    };
+};
+
+fun[exp] make_err_val(val: Value, msg: str): LuaErr = {
+    return {
+        kind = ERR_LUA,
+        val = val,
+        msg = msg,
+        chunk = "",
+        line = 0,
+        exit_code = 1,
+        trace = {},
+    };
+};
+
+fun[exp] make_err_syntax(chunk: str, line: int, msg: str, is_eof: bol): LuaErr = {
+    var[mut] k: int = ERR_SYNTAX;
+    if (is_eof) { k = ERR_EOF; };
+    return {
+        kind = k,
+        val = Value::Nil,
+        msg = msg,
+        chunk = chunk,
+        line = line,
+        exit_code = 1,
+        trace = {},
+    };
+};
+
+fun[exp] make_err_fuel(limit: int): LuaErr = {
+    return {
+        kind = ERR_FUEL,
+        val = Value::Nil,
+        msg = "evaluation ran more than " + std::fmt::int_to_str(limit) + " instructions",
+        chunk = "",
+        line = 0,
+        exit_code = 1,
+        trace = {},
+    };
+};
+
+fun[exp] make_err_memory(limit: int): LuaErr = {
+    return {
+        kind = ERR_MEMORY,
+        val = Value::Nil,
+        msg = "evaluation allocated more than " + std::fmt::int_to_str(limit) + " bytes",
+        chunk = "",
+        line = 0,
+        exit_code = 1,
+        trace = {},
+    };
+};
+
+fun[exp] make_err_exit(code: int): LuaErr = {
+    return {
+        kind = ERR_EXIT,
+        val = Value::Nil,
+        msg = "",
+        chunk = "",
+        line = 0,
+        exit_code = code,
+        trace = {},
+    };
+};
+
+fun[exp] is_nil(v[bor]: Value): bol = {
+    when(v) {
+        is(Value::Nil) { return true; }
+        * { return false; }
+    };
+};
+
+fun[exp] is_truthy(v[bor]: Value): bol = {
+    when(v) {
+        is(Value::Nil) { return false; }
+        is(Value::Bool(b)) { return b; }
+        * { return true; }
+    };
+};
+
+fun[exp] type_name(v[bor]: Value): str = {
+    when(v) {
+        is(Value::Nil) { return "nil"; }
+        is(Value::Bool(_)) { return "boolean"; }
+        is(Value::Int(_)) { return "number"; }
+        is(Value::Float(_)) { return "number"; }
+        is(Value::Str(_)) { return "string"; }
+        is(Value::Table(_)) { return "table"; }
+        is(Value::Closure(_)) { return "function"; }
+        is(Value::Native(_)) { return "function"; }
+        is(Value::Thread(_)) { return "thread"; }
+        is(Value::UserData(_)) { return "userdata"; }
+    };
+};
+
+fun[exp] const_to_value(c[bor]: Constant): Value = {
+    when(c) {
+        is(Constant::Nil) { return Value::Nil; }
+        is(Constant::Bool(b)) { return Value::Bool(b); }
+        is(Constant::Int(n)) { return Value::Int(n); }
+        is(Constant::Float(f)) { return Value::Float(f); }
+        is(Constant::Str(id)) { return Value::Str(id); }
+    };
+};
+
+fun[exp] rawequal_scalar(a[bor]: Value, b[bor]: Value): bol = {
+    when(a) {
+        is(Value::Nil) {
+            when(b) {
+                is(Value::Nil) { return true; }
+                * { return false; }
+            };
+        }
+        is(Value::Bool(ab)) {
+            when(b) {
+                is(Value::Bool(bb)) { return ab == bb; }
+                * { return false; }
+            };
+        }
+        is(Value::Int(ai)) {
+            when(b) {
+                is(Value::Int(bi)) { return ai == bi; }
+                is(Value::Float(bf)) { return cmp_int_float(ai, bf) == 0; }
+                * { return false; }
+            };
+        }
+        is(Value::Float(af)) {
+            when(b) {
+                is(Value::Float(bf)) { return af == bf; }
+                is(Value::Int(bi)) { return cmp_int_float(bi, af) == 0; }
+                * { return false; }
+            };
+        }
+        is(Value::Str(as_id)) {
+            when(b) {
+                is(Value::Str(bs_id)) { return as_id == bs_id; }
+                * { return false; }
+            };
+        }
+        is(Value::Table(a_tbl)) {
+            when(b) {
+                is(Value::Table(b_tbl)) { return a_tbl == b_tbl; }
+                * { return false; }
+            };
+        }
+        is(Value::Closure(ac)) {
+            when(b) {
+                is(Value::Closure(bc)) { return ac == bc; }
+                * { return false; }
+            };
+        }
+        is(Value::Native(an)) {
+            when(b) {
+                is(Value::Native(bn)) { return an == bn; }
+                * { return false; }
+            };
+        }
+        is(Value::Thread(ath)) {
+            when(b) {
+                is(Value::Thread(bth)) { return ath == bth; }
+                * { return false; }
+            };
+        }
+        is(Value::UserData(au)) {
+            when(b) {
+                is(Value::UserData(bu)) { return au == bu; }
+                * { return false; }
+            };
+        }
+    };
+    return false;
+};
+
+// Metamethod indices (29 total).
+con[exp] MM_INDEX: int = 0;
+con[exp] MM_NEWINDEX: int = 1;
+con[exp] MM_CALL: int = 2;
+con[exp] MM_LEN: int = 3;
+con[exp] MM_CONCAT: int = 4;
+con[exp] MM_UNM: int = 5;
+con[exp] MM_BNOT: int = 6;
+con[exp] MM_ADD: int = 7;
+con[exp] MM_SUB: int = 8;
+con[exp] MM_MUL: int = 9;
+con[exp] MM_DIV: int = 10;
+con[exp] MM_IDIV: int = 11;
+con[exp] MM_MOD: int = 12;
+con[exp] MM_POW: int = 13;
+con[exp] MM_BAND: int = 14;
+con[exp] MM_BOR: int = 15;
+con[exp] MM_BXOR: int = 16;
+con[exp] MM_SHL: int = 17;
+con[exp] MM_SHR: int = 18;
+con[exp] MM_EQ: int = 19;
+con[exp] MM_LT: int = 20;
+con[exp] MM_LE: int = 21;
+con[exp] MM_TOSTRING: int = 22;
+con[exp] MM_NAME: int = 23;
+con[exp] MM_METATABLE: int = 24;
+con[exp] MM_PAIRS: int = 25;
+con[exp] MM_CLOSE: int = 26;
+con[exp] MM_GC: int = 27;
+con[exp] MM_MODE: int = 28;
+con[exp] MM_COUNT: int = 29;
+
+fun[exp] meta_name(mm: int): str = {
+    when(mm) {
+        case(MM_INDEX) { return "__index"; }
+        case(MM_NEWINDEX) { return "__newindex"; }
+        case(MM_CALL) { return "__call"; }
+        case(MM_LEN) { return "__len"; }
+        case(MM_CONCAT) { return "__concat"; }
+        case(MM_UNM) { return "__unm"; }
+        case(MM_BNOT) { return "__bnot"; }
+        case(MM_ADD) { return "__add"; }
+        case(MM_SUB) { return "__sub"; }
+        case(MM_MUL) { return "__mul"; }
+        case(MM_DIV) { return "__div"; }
+        case(MM_IDIV) { return "__idiv"; }
+        case(MM_MOD) { return "__mod"; }
+        case(MM_POW) { return "__pow"; }
+        case(MM_BAND) { return "__band"; }
+        case(MM_BOR) { return "__bor"; }
+        case(MM_BXOR) { return "__bxor"; }
+        case(MM_SHL) { return "__shl"; }
+        case(MM_SHR) { return "__shr"; }
+        case(MM_EQ) { return "__eq"; }
+        case(MM_LT) { return "__lt"; }
+        case(MM_LE) { return "__le"; }
+        case(MM_TOSTRING) { return "__tostring"; }
+        case(MM_NAME) { return "__name"; }
+        case(MM_METATABLE) { return "__metatable"; }
+        case(MM_PAIRS) { return "__pairs"; }
+        case(MM_CLOSE) { return "__close"; }
+        case(MM_GC) { return "__gc"; }
+        case(MM_MODE) { return "__mode"; }
+        * { return ""; }
+    };
+};
+
+fun[exp] meta_verb(mm: int): str = {
+    when(mm) {
+        case(MM_INDEX) { return "index into"; }
+        case(MM_NEWINDEX) { return "index-assign into"; }
+        case(MM_CALL) { return "call"; }
+        case(MM_LEN) { return "determine length of"; }
+        case(MM_CONCAT) { return "concatenate"; }
+        case(MM_UNM) { return "negate"; }
+        case(MM_BNOT) { return "binary negate"; }
+        case(MM_ADD) { return "add"; }
+        case(MM_SUB) { return "subtract"; }
+        case(MM_MUL) { return "multiply"; }
+        case(MM_DIV) { return "divide"; }
+        case(MM_IDIV) { return "flooring divide"; }
+        case(MM_MOD) { return "take modulus of"; }
+        case(MM_POW) { return "exponentiate"; }
+        case(MM_BAND) { return "binary and"; }
+        case(MM_BOR) { return "binary or"; }
+        case(MM_BXOR) { return "binary xor"; }
+        case(MM_SHL) { return "left shift"; }
+        case(MM_SHR) { return "right shift"; }
+        case(MM_EQ) { return "compare equality of"; }
+        case(MM_LT) { return "compare"; }
+        case(MM_LE) { return "compare"; }
+        case(MM_TOSTRING) { return "convert to string"; }
+        case(MM_NAME) { return "name"; }
+        case(MM_METATABLE) { return "protect the metatable of"; }
+        case(MM_PAIRS) { return "get pairs of"; }
+        case(MM_CLOSE) { return "close"; }
+        case(MM_GC) { return "finalize"; }
+        case(MM_MODE) { return "set the weakness of"; }
+        * { return "operate on"; }
+    };
+};
+
+fun[exp] meta_is_bitwise(mm: int): bol = {
+    return mm == MM_BAND or mm == MM_BOR or mm == MM_BXOR
+    or mm == MM_BNOT or mm == MM_SHL or mm == MM_SHR;
+};

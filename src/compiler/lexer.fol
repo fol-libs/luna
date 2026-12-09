@@ -1,0 +1,525 @@
+// Lua 5.4 lexer with full escape sequences, long strings/comments, hex floats, and line tracking.
+
+use std: pkg = {"std"};
+
+con[exp] TOK_EOF: int = 0;
+con[exp] TOK_NAME: int = 1;
+con[exp] TOK_INT: int = 2;
+con[exp] TOK_FLOAT: int = 3;
+con[exp] TOK_STRING: int = 4;
+
+// Keywords (22 Lua 5.4 keywords).
+con[exp] TOK_AND: int = 10;
+con[exp] TOK_BREAK: int = 11;
+con[exp] TOK_DO: int = 12;
+con[exp] TOK_ELSE: int = 13;
+con[exp] TOK_ELSEIF: int = 14;
+con[exp] TOK_END: int = 15;
+con[exp] TOK_FALSE: int = 16;
+con[exp] TOK_FOR: int = 17;
+con[exp] TOK_FUNCTION: int = 18;
+con[exp] TOK_GOTO: int = 19;
+con[exp] TOK_IF: int = 20;
+con[exp] TOK_IN: int = 21;
+con[exp] TOK_LOCAL: int = 22;
+con[exp] TOK_NIL: int = 23;
+con[exp] TOK_NOT: int = 24;
+con[exp] TOK_OR: int = 25;
+con[exp] TOK_REPEAT: int = 26;
+con[exp] TOK_RETURN: int = 27;
+con[exp] TOK_THEN: int = 28;
+con[exp] TOK_TRUE: int = 29;
+con[exp] TOK_UNTIL: int = 30;
+con[exp] TOK_WHILE: int = 31;
+
+// Operators and punctuation.
+con[exp] TOK_PLUS: int = 40;
+con[exp] TOK_MINUS: int = 41;
+con[exp] TOK_STAR: int = 42;
+con[exp] TOK_SLASH: int = 43;
+con[exp] TOK_IDIV: int = 44;
+con[exp] TOK_PERCENT: int = 45;
+con[exp] TOK_CARET: int = 46;
+con[exp] TOK_HASH: int = 47;
+con[exp] TOK_AMP: int = 48;
+con[exp] TOK_TILDE: int = 49;
+con[exp] TOK_PIPE: int = 50;
+con[exp] TOK_SHL: int = 51;
+con[exp] TOK_SHR: int = 52;
+con[exp] TOK_EQ: int = 53;
+con[exp] TOK_NEQ: int = 54;
+con[exp] TOK_LE: int = 55;
+con[exp] TOK_GE: int = 56;
+con[exp] TOK_LT: int = 57;
+con[exp] TOK_GT: int = 58;
+con[exp] TOK_ASSIGN: int = 59;
+con[exp] TOK_LPAREN: int = 60;
+con[exp] TOK_RPAREN: int = 61;
+con[exp] TOK_LBRACE: int = 62;
+con[exp] TOK_RBRACE: int = 63;
+con[exp] TOK_LBRACKET: int = 64;
+con[exp] TOK_RBRACKET: int = 65;
+con[exp] TOK_DBLCOLON: int = 66;
+con[exp] TOK_SEMI: int = 67;
+con[exp] TOK_COLON: int = 68;
+con[exp] TOK_COMMA: int = 69;
+con[exp] TOK_DOT: int = 70;
+con[exp] TOK_CONCAT: int = 71;
+con[exp] TOK_DOTS: int = 72;
+
+typ[exp] Token: rec = {
+    kind: int,
+    line: int,
+    int_val: int,
+    flt_val: flt,
+    text: str,
+    bytes: vec[u8],
+};
+
+fun make_tok(kind: int, line: int): Token = {
+    return { kind = kind, line = line, int_val = 0, flt_val = 0.0, text = "", bytes = {} };
+};
+
+fun is_ident_start(b: int): bol = {
+    return value::is_ascii_alpha(b) or b == 95;
+};
+
+fun is_ident_cont(b: int): bol = {
+    return value::is_ascii_alnum(b) or b == 95;
+};
+
+fun keyword_kind(name: str): int = {
+    when(name) {
+        case("and") { return TOK_AND; }
+        case("break") { return TOK_BREAK; }
+        case("do") { return TOK_DO; }
+        case("else") { return TOK_ELSE; }
+        case("elseif") { return TOK_ELSEIF; }
+        case("end") { return TOK_END; }
+        case("false") { return TOK_FALSE; }
+        case("for") { return TOK_FOR; }
+        case("function") { return TOK_FUNCTION; }
+        case("goto") { return TOK_GOTO; }
+        case("if") { return TOK_IF; }
+        case("in") { return TOK_IN; }
+        case("local") { return TOK_LOCAL; }
+        case("nil") { return TOK_NIL; }
+        case("not") { return TOK_NOT; }
+        case("or") { return TOK_OR; }
+        case("repeat") { return TOK_REPEAT; }
+        case("return") { return TOK_RETURN; }
+        case("then") { return TOK_THEN; }
+        case("true") { return TOK_TRUE; }
+        case("until") { return TOK_UNTIL; }
+        case("while") { return TOK_WHILE; }
+        * { return TOK_NAME; }
+    };
+};
+
+// Encode a Unicode code point up to 0x7FFFFFFF (Lua 5.4 extended UTF-8) into dst.
+pro[exp] encode_lua_utf8(dst[mut, bor]: vec[u8], cp: int): int / str = {
+    if (cp < 0 or cp > 2147483647) {
+        report "UTF-8 value too large";
+    };
+    if (cp < 128) {
+        dst.push(value::to_u8(cp));
+    } else if (cp < 2048) {
+        dst.push(value::to_u8(.bit_or(192, .shr(cp, 6))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(cp, 63))));
+    } else if (cp < 65536) {
+        dst.push(value::to_u8(.bit_or(224, .shr(cp, 12))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(.shr(cp, 6), 63))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(cp, 63))));
+    } else if (cp < 2097152) {
+        dst.push(value::to_u8(.bit_or(240, .shr(cp, 18))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(.shr(cp, 12), 63))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(.shr(cp, 6), 63))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(cp, 63))));
+    } else if (cp < 67108864) {
+        dst.push(value::to_u8(.bit_or(248, .shr(cp, 24))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(.shr(cp, 18), 63))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(.shr(cp, 12), 63))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(.shr(cp, 6), 63))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(cp, 63))));
+    } else {
+        dst.push(value::to_u8(.bit_or(252, .shr(cp, 30))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(.shr(cp, 24), 63))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(.shr(cp, 18), 63))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(.shr(cp, 12), 63))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(.shr(cp, 6), 63))));
+        dst.push(value::to_u8(.bit_or(128, .bit_and(cp, 63))));
+    };
+    return 0;
+};
+
+typ LexState: rec = {
+    pos: int,
+    line: int,
+    chunk: str,
+};
+
+// Advance past a single newline sequence (\n, \r, \r\n, \n\r).
+pro lex_newline(src[bor]: vec[u8], st[mut, bor]: LexState): non = {
+    var n: int = .len(src);
+    var first: int = value::u8_to_int(src[st.pos]);
+    st.pos = st.pos + 1;
+    if (st.pos < n) {
+        var second: int = value::u8_to_int(src[st.pos]);
+        if ((second == 10 or second == 13) and second != first) {
+            st.pos = st.pos + 1;
+        };
+    };
+    st.line = st.line + 1;
+    return;
+};
+
+// Count '=' signs after '[' or ']'. Returns count >= 0 if followed by matching bracket, else -1.
+fun check_long_bracket(src[bor]: vec[u8], start: int, bracket: int): int = {
+    var n: int = .len(src);
+    if (start >= n or value::u8_to_int(src[start]) != bracket) { return -1; };
+    var[mut] i: int = start + 1;
+    var[mut] eqs: int = 0;
+    while (i < n and value::u8_to_int(src[i]) == 61) {
+        eqs = eqs + 1;
+        i = i + 1;
+    };
+    if (i < n and value::u8_to_int(src[i]) == bracket) {
+        return eqs;
+    };
+    return -1;
+};
+
+pro read_long_string(src[bor]: vec[u8], st[mut, bor]: LexState, eqs: int, is_comment: bol): vec[u8] / value::LuaErr = {
+    var start_line: int = st.line;
+    var n: int = .len(src);
+    st.pos = st.pos + eqs + 2;
+    if (st.pos < n) {
+        var c0: int = value::u8_to_int(src[st.pos]);
+        if (c0 == 10 or c0 == 13) {
+            lex_newline(src, st);
+        };
+    };
+    var[mut] out: vec[u8] = {};
+    while (st.pos < n) {
+        var c: int = value::u8_to_int(src[st.pos]);
+        if (c == 93) {
+            var close_eqs: int = check_long_bracket(src, st.pos, 93);
+            if (close_eqs == eqs) {
+                st.pos = st.pos + eqs + 2;
+                return out;
+            };
+        };
+        if (c == 10 or c == 13) {
+            lex_newline(src, st);
+            if (not is_comment) { out.push(10); };
+        } else {
+            if (not is_comment) { out.push(src[st.pos]); };
+            st.pos = st.pos + 1;
+        };
+    };
+    if (is_comment) {
+        report value::make_err_syntax(st.chunk, start_line, "unfinished long comment", true);
+    };
+    report value::make_err_syntax(st.chunk, start_line, "unfinished long string", true);
+};
+
+pro read_short_string(src[bor]: vec[u8], st[mut, bor]: LexState, delim: int): vec[u8] / value::LuaErr = {
+    var start_line: int = st.line;
+    var n: int = .len(src);
+    st.pos = st.pos + 1;
+    var[mut] out: vec[u8] = {};
+    while (st.pos < n) {
+        var c: int = value::u8_to_int(src[st.pos]);
+        if (c == delim) {
+            st.pos = st.pos + 1;
+            return out;
+        };
+        if (c == 10 or c == 13) {
+            report value::make_err_syntax(st.chunk, st.line, "unfinished string", false);
+        };
+        if (c == 92) {
+            st.pos = st.pos + 1;
+            if (st.pos >= n) {
+                report value::make_err_syntax(st.chunk, start_line, "unfinished string", true);
+            };
+            var esc: int = value::u8_to_int(src[st.pos]);
+            if (esc == 97) { out.push(7); st.pos = st.pos + 1; }
+            else if (esc == 98) { out.push(8); st.pos = st.pos + 1; }
+            else if (esc == 102) { out.push(12); st.pos = st.pos + 1; }
+            else if (esc == 110) { out.push(10); st.pos = st.pos + 1; }
+            else if (esc == 114) { out.push(13); st.pos = st.pos + 1; }
+            else if (esc == 116) { out.push(9); st.pos = st.pos + 1; }
+            else if (esc == 118) { out.push(11); st.pos = st.pos + 1; }
+            else if (esc == 92 or esc == 34 or esc == 39) {
+                out.push(src[st.pos]);
+                st.pos = st.pos + 1;
+            } else if (esc == 10 or esc == 13) {
+                lex_newline(src, st);
+                out.push(10);
+            } else if (esc == 122) {
+                // \z skips following whitespace including newlines.
+                st.pos = st.pos + 1;
+                while (st.pos < n) {
+                    var ws: int = value::u8_to_int(src[st.pos]);
+                    if (ws == 10 or ws == 13) {
+                        lex_newline(src, st);
+                    } else if (value::is_ascii_space(ws)) {
+                        st.pos = st.pos + 1;
+                    } else {
+                        break;
+                    };
+                };
+            } else if (esc == 120) {
+                // \xHH
+                if (st.pos + 2 >= n) {
+                    report value::make_err_syntax(st.chunk, st.line, "hexadecimal digit expected", false);
+                };
+                var h1: int = value::hex_digit_val(value::u8_to_int(src[st.pos + 1]));
+                var h2: int = value::hex_digit_val(value::u8_to_int(src[st.pos + 2]));
+                if (h1 < 0 or h2 < 0) {
+                    report value::make_err_syntax(st.chunk, st.line, "hexadecimal digit expected", false);
+                };
+                out.push(value::to_u8(h1 * 16 + h2));
+                st.pos = st.pos + 3;
+            } else if (esc == 117) {
+                // \u{XXXX}
+                st.pos = st.pos + 1;
+                if (st.pos >= n or value::u8_to_int(src[st.pos]) != 123) {
+                    report value::make_err_syntax(st.chunk, st.line, "missing '{' in \\u escape", false);
+                };
+                st.pos = st.pos + 1;
+                var[mut] cp: int = 0;
+                var[mut] digits: int = 0;
+                while (st.pos < n and value::u8_to_int(src[st.pos]) != 125) {
+                    var hd: int = value::hex_digit_val(value::u8_to_int(src[st.pos]));
+                    if (hd < 0) {
+                        report value::make_err_syntax(st.chunk, st.line, "hexadecimal digit expected in \\u escape", false);
+                    };
+                    if (cp > 134217727) {
+                        report value::make_err_syntax(st.chunk, st.line, "UTF-8 value too large", false);
+                    };
+                    cp = cp * 16 + hd;
+                    digits = digits + 1;
+                    st.pos = st.pos + 1;
+                };
+                if (digits == 0 or st.pos >= n or value::u8_to_int(src[st.pos]) != 125) {
+                    report value::make_err_syntax(st.chunk, st.line, "missing '}' in \\u escape", false);
+                };
+                st.pos = st.pos + 1;
+                var _: int = encode_lua_utf8([mut, bor]out, cp) || on(emsg) {
+                    report value::make_err_syntax(st.chunk, st.line, emsg, false);
+                };
+            } else if (value::is_ascii_digit(esc)) {
+                var[mut] dec: int = esc - 48;
+                st.pos = st.pos + 1;
+                var[mut] cnt: int = 1;
+                while (cnt < 3 and st.pos < n and value::is_ascii_digit(value::u8_to_int(src[st.pos]))) {
+                    dec = dec * 10 + (value::u8_to_int(src[st.pos]) - 48);
+                    st.pos = st.pos + 1;
+                    cnt = cnt + 1;
+                };
+                if (dec > 255) {
+                    report value::make_err_syntax(st.chunk, st.line, "decimal escape too large", false);
+                };
+                out.push(value::to_u8(dec));
+            } else {
+                report value::make_err_syntax(st.chunk, st.line, "invalid escape sequence", false);
+            };
+        } else {
+            out.push(src[st.pos]);
+            st.pos = st.pos + 1;
+        };
+    };
+    report value::make_err_syntax(st.chunk, start_line, "unfinished string", true);
+};
+
+pro read_number(src[bor]: vec[u8], st[mut, bor]: LexState): Token / value::LuaErr = {
+    var line: int = st.line;
+    var n: int = .len(src);
+    var start: int = st.pos;
+    var[mut] is_hex: bol = false;
+    if (st.pos + 1 < n and value::u8_to_int(src[st.pos]) == 48) {
+        var c1: int = value::u8_to_int(src[st.pos + 1]);
+        if (c1 == 120 or c1 == 88) {
+            is_hex = true;
+            st.pos = st.pos + 2;
+        };
+    };
+    while (st.pos < n) {
+        var c: int = value::u8_to_int(src[st.pos]);
+        if ((is_hex and (c == 112 or c == 80)) or (not is_hex and (c == 101 or c == 69))) {
+            st.pos = st.pos + 1;
+            if (st.pos < n) {
+                var sgn: int = value::u8_to_int(src[st.pos]);
+                if (sgn == 43 or sgn == 45) { st.pos = st.pos + 1; };
+            };
+        } else if (value::is_ascii_alnum(c) or c == 46 or c == 95) {
+            st.pos = st.pos + 1;
+        } else {
+            break;
+        };
+    };
+    var slice: vec[u8] = value::bytes_slice(src, start, st.pos);
+    var parsed: opt[value::Value] = value::parse_lua_number([bor]slice);
+    when(parsed) {
+        on(pv) {
+            when([bor]pv) {
+                is(value::Value::Int(iv)) {
+                    var[mut] tok: Token = make_tok(TOK_INT, line);
+                    tok.int_val = iv;
+                    return tok;
+                }
+                is(value::Value::Float(fv)) {
+                    var[mut] tok: Token = make_tok(TOK_FLOAT, line);
+                    tok.flt_val = fv;
+                    return tok;
+                }
+                * {
+                    report value::make_err_syntax(st.chunk, line, "malformed number", false);
+                }
+            };
+        }
+        * {
+            report value::make_err_syntax(st.chunk, line, "malformed number", false);
+        }
+    };
+};
+
+// Tokenize a complete Lua 5.4 source buffer into a flat token vector ending with TOK_EOF.
+pro[exp] tokenize(src[bor]: vec[u8], chunk: str): vec[Token] / value::LuaErr = {
+    var n: int = .len(src);
+    var[mut] st: LexState = { pos = 0, line = 1, chunk = chunk };
+    var[mut] out: vec[Token] = {};
+
+    // Skip optional UTF-8 BOM.
+    if (n >= 3 and value::u8_to_int(src[0]) == 239 and value::u8_to_int(src[1]) == 187 and value::u8_to_int(src[2]) == 191) {
+        st.pos = 3;
+    };
+    // Skip optional shebang line (#!...).
+    if (st.pos < n and value::u8_to_int(src[st.pos]) == 35) {
+        while (st.pos < n) {
+            var c: int = value::u8_to_int(src[st.pos]);
+            if (c == 10 or c == 13) {
+                lex_newline(src, [mut, bor]st);
+                break;
+            };
+            st.pos = st.pos + 1;
+        };
+    };
+
+    while (st.pos < n) {
+        var c: int = value::u8_to_int(src[st.pos]);
+        if (c == 10 or c == 13) {
+            lex_newline(src, [mut, bor]st);
+        } else if (value::is_ascii_space(c)) {
+            st.pos = st.pos + 1;
+        } else if (c == 45 and st.pos + 1 < n and value::u8_to_int(src[st.pos + 1]) == 45) {
+            // Comment (-- or --[=[...]=]).
+            st.pos = st.pos + 2;
+            var eqs: int = check_long_bracket(src, st.pos, 91);
+            if (eqs >= 0) {
+                var _: vec[u8] = read_long_string(src, [mut, bor]st, eqs, true) || report;
+            } else {
+                while (st.pos < n) {
+                    var cc: int = value::u8_to_int(src[st.pos]);
+                    if (cc == 10 or cc == 13) { break; };
+                    st.pos = st.pos + 1;
+                };
+            };
+        } else if (c == 34 or c == 39) {
+            var line: int = st.line;
+            var sbytes: vec[u8] = read_short_string(src, [mut, bor]st, c) || report;
+            var[mut] tok: Token = make_tok(TOK_STRING, line);
+            tok.bytes = [mov]sbytes;
+            out.push([mov]tok);
+        } else if (c == 91) {
+            var eqs: int = check_long_bracket(src, st.pos, 91);
+            if (eqs >= 0) {
+                var line: int = st.line;
+                var sbytes: vec[u8] = read_long_string(src, [mut, bor]st, eqs, false) || report;
+                var[mut] tok: Token = make_tok(TOK_STRING, line);
+                tok.bytes = [mov]sbytes;
+                out.push([mov]tok);
+            } else if (st.pos + 1 < n and value::u8_to_int(src[st.pos + 1]) == 61) {
+                report value::make_err_syntax(st.chunk, st.line, "invalid long string delimiter", false);
+            } else {
+                out.push(make_tok(TOK_LBRACKET, st.line));
+                st.pos = st.pos + 1;
+            };
+        } else if (value::is_ascii_digit(c) or (c == 46 and st.pos + 1 < n and value::is_ascii_digit(value::u8_to_int(src[st.pos + 1])))) {
+            var num_tok: Token = read_number(src, [mut, bor]st) || report;
+            out.push([mov]num_tok);
+        } else if (is_ident_start(c)) {
+            var line: int = st.line;
+            var start: int = st.pos;
+            st.pos = st.pos + 1;
+            while (st.pos < n and is_ident_cont(value::u8_to_int(src[st.pos]))) {
+                st.pos = st.pos + 1;
+            };
+            var slice: vec[u8] = value::bytes_slice(src, start, st.pos);
+            var name: str = .str_from_bytes(slice);
+            var kw: int = keyword_kind(name);
+            var[mut] tok: Token = make_tok(kw, line);
+            if (kw == TOK_NAME) { tok.text = name; };
+            out.push([mov]tok);
+        } else {
+            var line: int = st.line;
+            var next_c: int = -1;
+            if (st.pos + 1 < n) { next_c = value::u8_to_int(src[st.pos + 1]); };
+            if (c == 43) { out.push(make_tok(TOK_PLUS, line)); st.pos = st.pos + 1; }
+            else if (c == 45) { out.push(make_tok(TOK_MINUS, line)); st.pos = st.pos + 1; }
+            else if (c == 42) { out.push(make_tok(TOK_STAR, line)); st.pos = st.pos + 1; }
+            else if (c == 47) {
+                if (next_c == 47) { out.push(make_tok(TOK_IDIV, line)); st.pos = st.pos + 2; }
+                else { out.push(make_tok(TOK_SLASH, line)); st.pos = st.pos + 1; };
+            } else if (c == 37) { out.push(make_tok(TOK_PERCENT, line)); st.pos = st.pos + 1; }
+            else if (c == 94) { out.push(make_tok(TOK_CARET, line)); st.pos = st.pos + 1; }
+            else if (c == 35) { out.push(make_tok(TOK_HASH, line)); st.pos = st.pos + 1; }
+            else if (c == 38) { out.push(make_tok(TOK_AMP, line)); st.pos = st.pos + 1; }
+            else if (c == 124) { out.push(make_tok(TOK_PIPE, line)); st.pos = st.pos + 1; }
+            else if (c == 126) {
+                if (next_c == 61) { out.push(make_tok(TOK_NEQ, line)); st.pos = st.pos + 2; }
+                else { out.push(make_tok(TOK_TILDE, line)); st.pos = st.pos + 1; };
+            } else if (c == 61) {
+                if (next_c == 61) { out.push(make_tok(TOK_EQ, line)); st.pos = st.pos + 2; }
+                else { out.push(make_tok(TOK_ASSIGN, line)); st.pos = st.pos + 1; };
+            } else if (c == 60) {
+                if (next_c == 61) { out.push(make_tok(TOK_LE, line)); st.pos = st.pos + 2; }
+                else if (next_c == 60) { out.push(make_tok(TOK_SHL, line)); st.pos = st.pos + 2; }
+                else { out.push(make_tok(TOK_LT, line)); st.pos = st.pos + 1; };
+            } else if (c == 62) {
+                if (next_c == 61) { out.push(make_tok(TOK_GE, line)); st.pos = st.pos + 2; }
+                else if (next_c == 62) { out.push(make_tok(TOK_SHR, line)); st.pos = st.pos + 2; }
+                else { out.push(make_tok(TOK_GT, line)); st.pos = st.pos + 1; };
+            } else if (c == 40) { out.push(make_tok(TOK_LPAREN, line)); st.pos = st.pos + 1; }
+            else if (c == 41) { out.push(make_tok(TOK_RPAREN, line)); st.pos = st.pos + 1; }
+            else if (c == 123) { out.push(make_tok(TOK_LBRACE, line)); st.pos = st.pos + 1; }
+            else if (c == 125) { out.push(make_tok(TOK_RBRACE, line)); st.pos = st.pos + 1; }
+            else if (c == 93) { out.push(make_tok(TOK_RBRACKET, line)); st.pos = st.pos + 1; }
+            else if (c == 59) { out.push(make_tok(TOK_SEMI, line)); st.pos = st.pos + 1; }
+            else if (c == 44) { out.push(make_tok(TOK_COMMA, line)); st.pos = st.pos + 1; }
+            else if (c == 58) {
+                if (next_c == 58) { out.push(make_tok(TOK_DBLCOLON, line)); st.pos = st.pos + 2; }
+                else { out.push(make_tok(TOK_COLON, line)); st.pos = st.pos + 1; };
+            } else if (c == 46) {
+                if (next_c == 46) {
+                    if (st.pos + 2 < n and value::u8_to_int(src[st.pos + 2]) == 46) {
+                        out.push(make_tok(TOK_DOTS, line));
+                        st.pos = st.pos + 3;
+                    } else {
+                        out.push(make_tok(TOK_CONCAT, line));
+                        st.pos = st.pos + 2;
+                    };
+                } else {
+                    out.push(make_tok(TOK_DOT, line));
+                    st.pos = st.pos + 1;
+                };
+            } else {
+                report value::make_err_syntax(st.chunk, line, "unexpected symbol", false);
+            };
+        };
+    };
+
+    out.push(make_tok(TOK_EOF, st.line));
+    return out;
+};

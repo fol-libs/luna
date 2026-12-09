@@ -1,0 +1,208 @@
+// Lua 5.4 utf8 standard library (strict and lax UTF-8 decoding/encoding).
+
+con UTF8_CHAR: int = 1;
+con UTF8_CODES: int = 2;
+con UTF8_CODES_ITER: int = 3;
+con UTF8_CODEPOINT: int = 4;
+con UTF8_LEN: int = 5;
+con UTF8_OFFSET: int = 6;
+
+pro[exp] load_utf8(v[mut, bor]: heap::Vm): non = {
+    var ut: int = heap::table_new(v, 0, 8);
+    heap::register_native(v, ut, "char", NK_UTF8, UTF8_CHAR);
+    heap::register_native(v, ut, "codes", NK_UTF8, UTF8_CODES);
+    heap::register_native(v, ut, "codepoint", NK_UTF8, UTF8_CODEPOINT);
+    heap::register_native(v, ut, "len", NK_UTF8, UTF8_LEN);
+    heap::register_native(v, ut, "offset", NK_UTF8, UTF8_OFFSET);
+    // Lua 5.4 utf8.charpattern: "[\0-\x7F\xC2-\xFD][\x80-\xBF]*"
+    var pat_bytes: vec[u8] = {
+        91, 0, 45, 127, 194, 45, 253, 93,
+        91, 128, 45, 191, 93, 42,
+    };
+    var psid: int = heap::intern_bytes(v, [mov]pat_bytes);
+    heap::set_field_str(v, ut, "charpattern", value::Value::Str(psid));
+    heap::set_global_str(v, "utf8", value::Value::Table(ut));
+    return;
+};
+
+// Decode one UTF-8 sequence at byte offset `pos` (0-based). `lax` allows surrogates and > U+10FFFF up to 0x7FFFFFFF.
+fun utf8_decode_at(b[bor]: vec[u8], pos: int, lax: bol): Utf8Decode = {
+    var n: int = .len(b);
+    if (pos < 0 or pos >= n) { return { ok = false, cp = 0, next_pos = pos }; };
+    var c0: int = value::u8_to_int(b[pos]);
+    if (c0 < 128) {
+        return { ok = true, cp = c0, next_pos = pos + 1 };
+    };
+    var[mut] need: int = 0;
+    var[mut] cp: int = 0;
+    var[mut] min_cp: int = 0;
+    if (c0 >= 192 and c0 <= 223) { need = 1; cp = .bit_and(c0, 31); min_cp = 128; }
+    else if (c0 >= 224 and c0 <= 239) { need = 2; cp = .bit_and(c0, 15); min_cp = 2048; }
+    else if (c0 >= 240 and c0 <= 247) { need = 3; cp = .bit_and(c0, 7); min_cp = 65536; }
+    else if (lax and c0 >= 248 and c0 <= 251) { need = 4; cp = .bit_and(c0, 3); min_cp = 2097152; }
+    else if (lax and c0 >= 252 and c0 <= 253) { need = 5; cp = .bit_and(c0, 1); min_cp = 67108864; }
+    else { return { ok = false, cp = 0, next_pos = pos }; };
+
+    if (pos + need >= n) { return { ok = false, cp = 0, next_pos = pos }; };
+    var[mut] i: int = 1;
+    while (i <= need) {
+        var ci: int = value::u8_to_int(b[pos + i]);
+        if (.bit_and(ci, 192) != 128) { return { ok = false, cp = 0, next_pos = pos }; };
+        cp = .bit_or(.shl(cp, 6), .bit_and(ci, 63));
+        i = i + 1;
+    };
+    if (cp < min_cp) { return { ok = false, cp = 0, next_pos = pos }; };
+    if (not lax) {
+        if (cp > 1114111 or (cp >= 55296 and cp <= 57343)) {
+            return { ok = false, cp = 0, next_pos = pos };
+        };
+    };
+    return { ok = true, cp = cp, next_pos = pos + need + 1 };
+};
+
+fun is_cont_byte(b: int): bol = {
+    return .bit_and(b, 192) == 128;
+};
+
+fun rel_pos(pos: int, len: int): int = {
+    if (pos >= 0) { return pos; };
+    if (pos < 0 - len) { return 0; };
+    return len + pos + 1;
+};
+
+pro call_utf8(v[mut, bor]: heap::Vm, tid: int, native_id: int, tag: int, base: int, argc: int, ret_dest: int): vm::NativeOutcome = {
+    when(tag) {
+        case(UTF8_CHAR) {
+            var[mut] out: vec[u8] = {};
+            var[mut] i: int = 0;
+            while (i < argc) {
+                var cp: int = check_int_arg([bor]v, tid, base, argc, i, "char") || on(e) { return ret_err(e); };
+                if (cp < 0 or cp > 1114111) {
+                    return ret_err("bad argument #" + std::fmt::int_to_str(i + 1) + " to 'char' (value out of range)");
+                };
+                var _e: int = compiler::encode_lua_utf8([mut, bor]out, cp) || on(e) { return ret_err(e); };
+                i = i + 1;
+            };
+            var sid: int = heap::intern_bytes(v, [mov]out);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        case(UTF8_LEN) {
+            var b: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "len") || on(e) { return ret_err(e); };
+            var n: int = .len(b);
+            var i_in: int = opt_int_arg([bor]v, tid, base, argc, 1, 1, "len") || on(e) { return ret_err(e); };
+            var j_in: int = opt_int_arg([bor]v, tid, base, argc, 2, -1, "len") || on(e) { return ret_err(e); };
+            var lax: bol = argc >= 4 and value::is_truthy([bor]v.threads[tid].stack[base + 3]);
+            var posi: int = rel_pos(i_in, n);
+            var posj: int = rel_pos(j_in, n);
+            if (posi < 1 or posi > n + 1) { return ret_err("bad argument #2 to 'len' (initial position out of bounds)"); };
+            if (posj > n) { return ret_err("bad argument #3 to 'len' (final position out of bounds)"); };
+            var[mut] p: int = posi - 1;
+            var[mut] count: int = 0;
+            while (p < posj) {
+                var d: Utf8Decode = utf8_decode_at([bor]b, p, lax);
+                if (not d.ok) {
+                    return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Int(p + 1));
+                };
+                p = d.next_pos;
+                count = count + 1;
+            };
+            return ret_one(v, tid, ret_dest, value::Value::Int(count));
+        }
+        case(UTF8_CODEPOINT) {
+            var b: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "codepoint") || on(e) { return ret_err(e); };
+            var n: int = .len(b);
+            var i_in: int = opt_int_arg([bor]v, tid, base, argc, 1, 1, "codepoint") || on(e) { return ret_err(e); };
+            var posi: int = rel_pos(i_in, n);
+            var j_in: int = opt_int_arg([bor]v, tid, base, argc, 2, posi, "codepoint") || on(e) { return ret_err(e); };
+            var posj: int = rel_pos(j_in, n);
+            var lax: bol = argc >= 4 and value::is_truthy([bor]v.threads[tid].stack[base + 3]);
+            if (posi < 1) { return ret_err("bad argument #2 to 'codepoint' (out of bounds)"); };
+            if (posj > n) { return ret_err("bad argument #3 to 'codepoint' (out of bounds)"); };
+            if (posi > posj) { return ret_none(); };
+            var[mut] out: vec[value::Value] = {};
+            var[mut] p: int = posi - 1;
+            while (p < posj) {
+                if (v.fuel_enabled) {
+                    if (v.fuel_remaining <= 0) {
+                        return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit));
+                    };
+                    v.fuel_remaining = v.fuel_remaining - 1;
+                };
+                if (v.memory_limit > 0 and (v.mem_bytes - v.mem_base_bytes) + (.len(out) + 1) * 24 > v.memory_limit) {
+                    if (v.gc_running) { heap::gc_collect(v); };
+                    if ((v.mem_bytes - v.mem_base_bytes) + (.len(out) + 1) * 24 > v.memory_limit) {
+                        return vm::NativeOutcome::Raise(value::make_err_memory(v.memory_limit));
+                    };
+                };
+                var d: Utf8Decode = utf8_decode_at([bor]b, p, lax);
+                if (not d.ok) { return ret_err("invalid UTF-8 code"); };
+                out.push(value::Value::Int(d.cp));
+                p = d.next_pos;
+            };
+            return ret_vals(v, tid, ret_dest, [bor]out);
+        }
+        case(UTF8_CODES) {
+            var b: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "codes") || on(e) { return ret_err(e); };
+            var sid: int = heap::intern_bytes(v, [mov]b);
+            var lax: bol = argc >= 2 and value::is_truthy([bor]v.threads[tid].stack[base + 1]);
+            var iter_id: int = heap::native_new(v, NK_UTF8, UTF8_CODES_ITER, "utf8_codes_iter", { value::Value::Bool(lax) });
+            var out: vec[value::Value] = { value::Value::Native(iter_id), value::Value::Str(sid), value::Value::Nil };
+            return ret_vals(v, tid, ret_dest, [bor]out);
+        }
+        case(UTF8_CODES_ITER) {
+            var b: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "codes") || on(e) { return ret_err(e); };
+            var n: int = .len(b);
+            var lax: bol = value::is_truthy([bor]v.callbacks[native_id].upvalues[0]);
+            var[mut] p: int = 0;
+            if (argc >= 2 and not value::is_nil([bor]v.threads[tid].stack[base + 1])) {
+                var prev: int = check_int_arg([bor]v, tid, base, argc, 1, "codes") || on(e) { return ret_err(e); };
+                if (prev < 1 or prev > n) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+                var dprev: Utf8Decode = utf8_decode_at([bor]b, prev - 1, lax);
+                if (not dprev.ok) { return ret_err("invalid UTF-8 code"); };
+                p = dprev.next_pos;
+            };
+            if (p >= n) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+            var d: Utf8Decode = utf8_decode_at([bor]b, p, lax);
+            if (not d.ok) { return ret_err("invalid UTF-8 code"); };
+            return ret_two(v, tid, ret_dest, value::Value::Int(p + 1), value::Value::Int(d.cp));
+        }
+        case(UTF8_OFFSET) {
+            var b: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "offset") || on(e) { return ret_err(e); };
+            var nbytes: int = .len(b);
+            var n_in: int = check_int_arg([bor]v, tid, base, argc, 1, "offset") || on(e) { return ret_err(e); };
+            var[mut] def_i: int = 1;
+            if (n_in < 0) { def_i = nbytes + 1; };
+            var i_in: int = opt_int_arg([bor]v, tid, base, argc, 2, def_i, "offset") || on(e) { return ret_err(e); };
+            var posi: int = rel_pos(i_in, nbytes);
+            if (posi < 1 or posi > nbytes + 1) { return ret_err("bad argument #3 to 'offset' (position out of bounds)"); };
+            var[mut] p: int = posi - 1;
+            if (n_in == 0) {
+                while (p > 0 and is_cont_byte(value::u8_to_int(b[p]))) { p = p - 1; };
+                return ret_one(v, tid, ret_dest, value::Value::Int(p + 1));
+            };
+            if (p < nbytes and is_cont_byte(value::u8_to_int(b[p]))) {
+                return ret_err("initial position is a continuation byte");
+            };
+            if (n_in < 0) {
+                if (n_in == value::int_min()) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+                var[mut] rem: int = 0 - n_in;
+                while (rem > 0 and p > 0) {
+                    p = p - 1;
+                    while (p > 0 and is_cont_byte(value::u8_to_int(b[p]))) { p = p - 1; };
+                    rem = rem - 1;
+                };
+                if (rem > 0) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+                return ret_one(v, tid, ret_dest, value::Value::Int(p + 1));
+            };
+            var[mut] rem: int = n_in - 1;
+            while (rem > 0 and p < nbytes) {
+                p = p + 1;
+                while (p < nbytes and is_cont_byte(value::u8_to_int(b[p]))) { p = p + 1; };
+                rem = rem - 1;
+            };
+            if (rem > 0) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+            return ret_one(v, tid, ret_dest, value::Value::Int(p + 1));
+        }
+        * { return ret_err("unknown utf8 function"); }
+    };
+};

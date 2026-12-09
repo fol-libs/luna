@@ -1,0 +1,448 @@
+// Arena object allocators, upvalue management, userdata, and deep freeze.
+
+pro[exp] table_new(vm[mut, bor]: Vm, array_hint: int, map_hint: int): int = {
+    var[mut] id: int = -1;
+    var flen: int = .len(vm.free_tables);
+    if (flen > 0) {
+        id = vm.free_tables[flen - 1];
+        vm.free_tables.pop();
+        vm.tables[id].alive = true;
+        vm.tables[id].marked = false;
+        vm.tables[id].readonly = false;
+        vm.tables[id].intercept_all = false;
+        vm.tables[id].finalized = false;
+        vm.tables[id].weak_mode = WEAK_NONE;
+        vm.tables[id].metatable = -1;
+        vm.tables[id].map_count = 0;
+        if (array_hint > 0) { vm.tables[id].array.reserve(array_hint); };
+    } else {
+        var[mut] arr_buf: vec[value::Value] = {};
+        if (array_hint > 0) { arr_buf.reserve(array_hint); };
+        id = .len(vm.tables);
+        vm.tables.push({
+            alive = true,
+            marked = false,
+            readonly = false,
+            intercept_all = false,
+            finalized = false,
+            weak_mode = WEAK_NONE,
+            metatable = -1,
+            array = [mov]arr_buf,
+            entries = {},
+            free_entries = {},
+            buckets = {},
+            map_count = 0,
+        });
+    };
+    charge_mem(vm, 96);
+    if (map_hint > 0) {
+        var[mut] cap: int = 8;
+        while (cap < map_hint * 2 and cap < 1048576) { cap = cap * 2; };
+        table_rehash_map(vm, id, cap);
+    };
+    return id;
+};
+
+pro[exp] proto_new(vm[mut, bor]: Vm, source: str): int = {
+    var[mut] id: int = -1;
+    var flen: int = .len(vm.free_protos);
+    if (flen > 0) {
+        id = vm.free_protos[flen - 1];
+        vm.free_protos.pop();
+        vm.protos[id] = {
+            alive = true,
+            marked = false,
+            source = source,
+            line_defined = 0,
+            last_line_defined = 0,
+            num_params = 0,
+            is_vararg = false,
+            stack_size = 2,
+            code = {},
+            lines = {},
+            constants = {},
+            upvalues = {},
+            protos = {},
+            debug_locals = {},
+        };
+    } else {
+        id = .len(vm.protos);
+        vm.protos.push({
+            alive = true,
+            marked = false,
+            source = source,
+            line_defined = 0,
+            last_line_defined = 0,
+            num_params = 0,
+            is_vararg = false,
+            stack_size = 2,
+            code = {},
+            lines = {},
+            constants = {},
+            upvalues = {},
+            protos = {},
+            debug_locals = {},
+        });
+    };
+    charge_mem(vm, 128);
+    return id;
+};
+
+pro[exp] upvalue_new_closed(vm[mut, bor]: Vm, v: value::Value): int = {
+    var[mut] id: int = -1;
+    var flen: int = .len(vm.free_upvalues);
+    if (flen > 0) {
+        id = vm.free_upvalues[flen - 1];
+        vm.free_upvalues.pop();
+        vm.upvalues[id] = {
+            alive = true,
+            marked = false,
+            is_open = false,
+            thread_id = -1,
+            stack_idx = 0,
+            closed = v,
+        };
+    } else {
+        id = .len(vm.upvalues);
+        vm.upvalues.push({
+            alive = true,
+            marked = false,
+            is_open = false,
+            thread_id = -1,
+            stack_idx = 0,
+            closed = v,
+        });
+    };
+    charge_mem(vm, 32);
+    return id;
+};
+
+// Find or create an open upvalue pointing to thread_id's stack_idx.
+pro[exp] upvalue_get_open(vm[mut, bor]: Vm, tid: int, stack_idx: int): int = {
+    var n: int = .len(vm.threads[tid].open_upvalues);
+    var[mut] i: int = n - 1;
+    while (i >= 0) {
+        var uid: int = vm.threads[tid].open_upvalues[i];
+        if (vm.upvalues[uid].is_open and vm.upvalues[uid].stack_idx == stack_idx) {
+            return uid;
+        };
+        i = i - 1;
+    };
+    var[mut] id: int = -1;
+    var flen: int = .len(vm.free_upvalues);
+    if (flen > 0) {
+        id = vm.free_upvalues[flen - 1];
+        vm.free_upvalues.pop();
+        vm.upvalues[id] = {
+            alive = true,
+            marked = false,
+            is_open = true,
+            thread_id = tid,
+            stack_idx = stack_idx,
+            closed = value::Value::Nil,
+        };
+    } else {
+        id = .len(vm.upvalues);
+        vm.upvalues.push({
+            alive = true,
+            marked = false,
+            is_open = true,
+            thread_id = tid,
+            stack_idx = stack_idx,
+            closed = value::Value::Nil,
+        });
+    };
+    vm.threads[tid].open_upvalues.push(id);
+    charge_mem(vm, 32);
+    return id;
+};
+
+// Close all open upvalues on thread tid at stack_idx >= min_idx.
+pro[exp] close_upvalues_from(vm[mut, bor]: Vm, tid: int, min_idx: int): non = {
+    var[mut] kept: vec[int] = {};
+    var n: int = .len(vm.threads[tid].open_upvalues);
+    var slen: int = .len(vm.threads[tid].stack);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var uid: int = vm.threads[tid].open_upvalues[i];
+        if (vm.upvalues[uid].is_open and vm.upvalues[uid].stack_idx >= min_idx) {
+            var sidx: int = vm.upvalues[uid].stack_idx;
+            var[mut] captured: value::Value = value::Value::Nil;
+            if (sidx >= 0 and sidx < slen) {
+                captured = vm.threads[tid].stack[sidx];
+            };
+            vm.upvalues[uid].is_open = false;
+            vm.upvalues[uid].closed = captured;
+        } else if (vm.upvalues[uid].is_open) {
+            kept.push(uid);
+        };
+        i = i + 1;
+    };
+    vm.threads[tid].open_upvalues = [mov]kept;
+    return;
+};
+
+fun[exp] upvalue_get(vm[bor]: Vm, uid: int): value::Value = {
+    if (vm.upvalues[uid].is_open) {
+        var tid: int = vm.upvalues[uid].thread_id;
+        var sidx: int = vm.upvalues[uid].stack_idx;
+        if (tid >= 0 and sidx >= 0 and sidx < .len(vm.threads[tid].stack)) {
+            return vm.threads[tid].stack[sidx];
+        };
+        return value::Value::Nil;
+    };
+    return vm.upvalues[uid].closed;
+};
+
+pro[exp] upvalue_set(vm[mut, bor]: Vm, uid: int, v: value::Value): non = {
+    if (vm.upvalues[uid].is_open) {
+        var tid: int = vm.upvalues[uid].thread_id;
+        var sidx: int = vm.upvalues[uid].stack_idx;
+        thread_ensure_stack(vm, tid, sidx + 1);
+        vm.threads[tid].stack[sidx] = v;
+        return;
+    };
+    vm.upvalues[uid].closed = v;
+    return;
+};
+
+pro[exp] closure_new(vm[mut, bor]: Vm, proto_id: int, upvals: vec[int]): int = {
+    var[mut] id: int = -1;
+    var flen: int = .len(vm.free_closures);
+    if (flen > 0) {
+        id = vm.free_closures[flen - 1];
+        vm.free_closures.pop();
+        vm.closures[id] = {
+            alive = true,
+            marked = false,
+            proto_id = proto_id,
+            upvalues = [mov]upvals,
+        };
+    } else {
+        id = .len(vm.closures);
+        vm.closures.push({
+            alive = true,
+            marked = false,
+            proto_id = proto_id,
+            upvalues = [mov]upvals,
+        });
+    };
+    charge_mem(vm, 48);
+    return id;
+};
+
+pro[exp] native_new(vm[mut, bor]: Vm, kind: int, tag: int, name: str, upvals: vec[value::Value]): int = {
+    var[mut] id: int = -1;
+    var flen: int = .len(vm.free_callbacks);
+    if (flen > 0) {
+        id = vm.free_callbacks[flen - 1];
+        vm.free_callbacks.pop();
+        vm.callbacks[id] = {
+            alive = true,
+            marked = false,
+            kind = kind,
+            tag = tag,
+            name = name,
+            upvalues = [mov]upvals,
+        };
+    } else {
+        id = .len(vm.callbacks);
+        vm.callbacks.push({
+            alive = true,
+            marked = false,
+            kind = kind,
+            tag = tag,
+            name = name,
+            upvalues = [mov]upvals,
+        });
+    };
+    charge_mem(vm, 48);
+    return id;
+};
+
+pro[exp] thread_new(vm[mut, bor]: Vm, is_main: bol): int = {
+    var depth: int = vm.max_call_depth;
+    var[mut] id: int = -1;
+    var flen: int = .len(vm.free_threads);
+    if (flen > 0) {
+        id = vm.free_threads[flen - 1];
+        vm.free_threads.pop();
+        vm.threads[id] = {
+            alive = true,
+            marked = false,
+            status = THREAD_SUSPENDED,
+            is_main = is_main,
+            caller_thread = -1,
+            max_call_depth = depth,
+            stack = {},
+            frames = {},
+            open_upvalues = {},
+            tbc_slots = {},
+            has_err = false,
+            last_err = value::make_err_msg(""),
+        };
+    } else {
+        id = .len(vm.threads);
+        vm.threads.push({
+            alive = true,
+            marked = false,
+            status = THREAD_SUSPENDED,
+            is_main = is_main,
+            caller_thread = -1,
+            max_call_depth = depth,
+            stack = {},
+            frames = {},
+            open_upvalues = {},
+            tbc_slots = {},
+            has_err = false,
+            last_err = value::make_err_msg(""),
+        });
+    };
+    charge_mem(vm, 128);
+    return id;
+};
+
+pro[exp] thread_ensure_stack(vm[mut, bor]: Vm, tid: int, needed: int): non = {
+    while (.len(vm.threads[tid].stack) < needed) {
+        vm.threads[tid].stack.push(value::Value::Nil);
+    };
+    return;
+};
+
+pro[exp] userdata_new(vm[mut, bor]: Vm, kind: int, mt: int, handle: int, aux_int: int, aux_bol: bol, aux_str: str): int = {
+    var[mut] id: int = -1;
+    var flen: int = .len(vm.free_userdata);
+    if (flen > 0) {
+        id = vm.free_userdata[flen - 1];
+        vm.free_userdata.pop();
+        vm.userdata[id] = {
+            alive = true,
+            marked = false,
+            finalized = false,
+            kind = kind,
+            metatable = mt,
+            handle = handle,
+            aux_int = aux_int,
+            aux_bol = aux_bol,
+            aux_str = aux_str,
+            aux_vals = {},
+            uservalues = {},
+        };
+    } else {
+        id = .len(vm.userdata);
+        vm.userdata.push({
+            alive = true,
+            marked = false,
+            finalized = false,
+            kind = kind,
+            metatable = mt,
+            handle = handle,
+            aux_int = aux_int,
+            aux_bol = aux_bol,
+            aux_str = aux_str,
+            aux_vals = {},
+            uservalues = {},
+        });
+    };
+    if (mt >= 0) {
+        var gc_key: int = vm.meta_str_ids[value::MM_GC];
+        var gc_mm: value::Value = table_raw_get_str([bor]vm, mt, gc_key);
+        if (not value::is_nil([bor]gc_mm)) {
+            register_finalizer(vm, true, id);
+        };
+    };
+    charge_mem(vm, 96);
+    return id;
+};
+
+pro[exp] register_finalizer(vm[mut, bor]: Vm, is_ud: bol, obj_id: int): non = {
+    // Skip if already registered.
+    var n: int = .len(vm.finalizers);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (vm.finalizers[i].is_userdata == is_ud and vm.finalizers[i].obj_id == obj_id) {
+            return;
+        };
+        i = i + 1;
+    };
+    vm.finalizers.push({ is_userdata = is_ud, obj_id = obj_id });
+    return;
+};
+
+// Cycle-safe deep freeze for functional mode (tables, metatables, and closure upvalues).
+pro[exp] deep_freeze(vm[mut, bor]: Vm, root: value::Value): non = {
+    var[mut] seen_tables: map[int, bol] = {};
+    var[mut] seen_closures: map[int, bol] = {};
+    var[mut] pending: vec[value::Value] = { root };
+    while (.len(pending) > 0) {
+        var cur: value::Value = pending[.len(pending) - 1];
+        pending.pop();
+        when([bor]cur) {
+            is(value::Value::Table(tid)) {
+                if (not seen_tables.contains(tid)) {
+                    seen_tables.insert(tid, true);
+                    vm.tables[tid].readonly = true;
+                    var mt: int = vm.tables[tid].metatable;
+                    if (mt >= 0) { pending.push(value::Value::Table(mt)); };
+                    var alen: int = .len(vm.tables[tid].array);
+                    var[mut] i: int = 0;
+                    while (i < alen) {
+                        var av: value::Value = vm.tables[tid].array[i];
+                        if (not value::is_nil([bor]av)) { pending.push(av); };
+                        i = i + 1;
+                    };
+                    var elen: int = .len(vm.tables[tid].entries);
+                    i = 0;
+                    while (i < elen) {
+                        if (vm.tables[tid].entries[i].alive) {
+                            pending.push(vm.tables[tid].entries[i].key);
+                            pending.push(vm.tables[tid].entries[i].value);
+                        };
+                        i = i + 1;
+                    };
+                };
+            }
+            is(value::Value::UserData(uid)) {
+                var mt: int = vm.userdata[uid].metatable;
+                if (mt >= 0) { pending.push(value::Value::Table(mt)); };
+            }
+            is(value::Value::Closure(cid)) {
+                if (not seen_closures.contains(cid)) {
+                    seen_closures.insert(cid, true);
+                    var un: int = .len(vm.closures[cid].upvalues);
+                    var[mut] i: int = 0;
+                    while (i < un) {
+                        var uid: int = vm.closures[cid].upvalues[i];
+                        var uv: value::Value = upvalue_get([bor]vm, uid);
+                        pending.push(uv);
+                        i = i + 1;
+                    };
+                };
+            }
+            * {}
+        };
+    };
+    return;
+};
+
+// Convenience: set a global by FOL str name.
+pro[exp] set_global_str(vm[mut, bor]: Vm, name: str, v: value::Value): non = {
+    var sid: int = intern_str(vm, name);
+    var glob_id: int = vm.globals_table;
+    if (check(table_raw_set(vm, glob_id, value::Value::Str(sid), v))) {};
+    return;
+};
+
+// Convenience: set a field on a table by FOL str name.
+pro[exp] set_field_str(vm[mut, bor]: Vm, tid: int, name: str, v: value::Value): non = {
+    var sid: int = intern_str(vm, name);
+    if (check(table_raw_set(vm, tid, value::Value::Str(sid), v))) {};
+    return;
+};
+
+// Convenience: register a native callback into a table.
+pro[exp] register_native(vm[mut, bor]: Vm, tid: int, name: str, kind: int, tag: int): int = {
+    var nid: int = native_new(vm, kind, tag, name, {});
+    set_field_str(vm, tid, name, value::Value::Native(nid));
+    return nid;
+};

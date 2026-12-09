@@ -1,0 +1,952 @@
+// Lua 5.4 pattern matching engine: find, match, gmatch, gsub (with stackless function replacement).
+
+con PAT_MAX_CAPTURES: int = 32;
+con PAT_MAX_DEPTH: int = 200;
+con PAT_MAX_STEPS: int = 2000000;
+con CAP_UNFINISHED: int = -1;
+con CAP_POSITION: int = -2;
+
+typ PatCapture: rec = {
+    init: int,
+    len: int,
+};
+
+typ MatchState: rec = {
+    src: vec[u8],
+    pat: vec[u8],
+    caps: vec[PatCapture],
+    depth: int,
+    steps: int,
+};
+
+typ MatchResult: rec = {
+    matched: bol,
+    start_pos: int,
+    end_pos: int,
+    caps: vec[PatCapture],
+};
+
+// Normalize 1-based Lua string index (with negative indexing from end) into 0-based byte offset.
+fun lua_pos_rel(pos: int, slen: int): int = {
+    if (pos > 0) { return pos - 1; };
+    if (pos == 0) { return 0; };
+    var p: int = slen + pos;
+    if (p < 0) { return 0; };
+    return p;
+};
+
+fun pat_is_alpha(c: int): bol = {
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122);
+};
+
+fun pat_is_digit(c: int): bol = {
+    return c >= 48 and c <= 57;
+};
+
+fun pat_is_alnum(c: int): bol = {
+    return pat_is_alpha(c) or pat_is_digit(c);
+};
+
+fun pat_is_space(c: int): bol = {
+    return c == 32 or (c >= 9 and c <= 13);
+};
+
+fun pat_is_cntrl(c: int): bol = {
+    return (c >= 0 and c <= 31) or c == 127;
+};
+
+fun pat_is_lower(c: int): bol = {
+    return c >= 97 and c <= 122;
+};
+
+fun pat_is_upper(c: int): bol = {
+    return c >= 65 and c <= 90;
+};
+
+fun pat_is_xdigit(c: int): bol = {
+    return pat_is_digit(c) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102);
+};
+
+fun pat_is_graph(c: int): bol = {
+    return c >= 33 and c <= 126;
+};
+
+fun pat_is_punct(c: int): bol = {
+    return pat_is_graph(c) and not pat_is_alnum(c);
+};
+
+fun pat_match_class(c: int, cl: int): bol = {
+    var[mut] low: int = cl;
+    if (cl >= 65 and cl <= 90) { low = cl + 32; };
+    var[mut] res: bol = false;
+    when(low) {
+        case(97) { res = pat_is_alpha(c); }       // %a
+        case(99) { res = pat_is_cntrl(c); }       // %c
+        case(100) { res = pat_is_digit(c); }      // %d
+        case(103) { res = pat_is_graph(c); }      // %g
+        case(108) { res = pat_is_lower(c); }      // %l
+        case(112) { res = pat_is_punct(c); }      // %p
+        case(115) { res = pat_is_space(c); }      // %s
+        case(117) { res = pat_is_upper(c); }      // %u
+        case(119) { res = pat_is_alnum(c); }      // %w
+        case(120) { res = pat_is_xdigit(c); }     // %x
+        * { return cl == c; }
+    };
+    if (cl >= 65 and cl <= 90) { return not res; };
+    return res;
+};
+
+fun pat_class_end(pat[bor]: vec[u8], p: int): int / str = {
+    var plen: int = .len(pat);
+    var ch: int = value::u8_to_int(pat[p]);
+    if (ch == 37) {
+        if (p + 1 >= plen) { report "malformed pattern (ends with '%')"; };
+        return p + 2;
+    };
+    if (ch == 91) {
+        var[mut] idx: int = p + 1;
+        if (idx < plen and value::u8_to_int(pat[idx]) == 94) { idx = idx + 1; };
+        var[mut] first: bol = true;
+        while (idx < plen) {
+            var bc: int = value::u8_to_int(pat[idx]);
+            if (bc == 93 and not first) { return idx + 1; };
+            first = false;
+            if (bc == 37) {
+                idx = idx + 1;
+                if (idx >= plen) { report "malformed pattern (ends with '%')"; };
+            };
+            idx = idx + 1;
+        };
+        report "malformed pattern (missing ']')";
+    };
+    return p + 1;
+};
+
+fun pat_match_bracket_class(c: int, pat[bor]: vec[u8], p: int, ec: int): bol = {
+    var[mut] sig: bol = true;
+    var[mut] idx: int = p + 1;
+    if (idx < ec and value::u8_to_int(pat[idx]) == 94) {
+        sig = false;
+        idx = idx + 1;
+    };
+    var end_c: int = ec - 1;
+    while (idx < end_c) {
+        var bc: int = value::u8_to_int(pat[idx]);
+        if (bc == 37) {
+            idx = idx + 1;
+            if (idx < end_c and pat_match_class(c, value::u8_to_int(pat[idx]))) {
+                return sig;
+            };
+        } else if (idx + 2 < end_c and value::u8_to_int(pat[idx + 1]) == 45) {
+            var lo: int = bc;
+            var hi: int = value::u8_to_int(pat[idx + 2]);
+            idx = idx + 2;
+            if (c >= lo and c <= hi) { return sig; };
+        } else {
+            if (bc == c) { return sig; };
+        };
+        idx = idx + 1;
+    };
+    return not sig;
+};
+
+fun pat_single_match(src[bor]: vec[u8], s: int, pat[bor]: vec[u8], p: int, ep: int): bol = {
+    if (s >= .len(src)) { return false; };
+    var c: int = value::u8_to_int(src[s]);
+    var pc: int = value::u8_to_int(pat[p]);
+    if (pc == 46) { return true; }; // '.'
+    if (pc == 37) { return pat_match_class(c, value::u8_to_int(pat[p + 1])); };
+    if (pc == 91) { return pat_match_bracket_class(c, pat, p, ep); };
+    return pc == c;
+};
+
+fun pat_capture_to_close(ms[bor]: MatchState): int / str = {
+    var[mut] i: int = .len(ms.caps) - 1;
+    while (i >= 0) {
+        if (ms.caps[i].len == CAP_UNFINISHED) { return i; };
+        i = i - 1;
+    };
+    report "invalid pattern capture";
+};
+
+fun pat_match_balance(src[bor]: vec[u8], s: int, pat[bor]: vec[u8], p: int): int / str = {
+    if (p + 2 >= .len(pat)) { report "malformed pattern (missing arguments to '%b')"; };
+    if (s >= .len(src)) { return -1; };
+    var b: int = value::u8_to_int(pat[p + 2]);
+    if (p + 3 >= .len(pat)) { report "malformed pattern (missing arguments to '%b')"; };
+    var e: int = value::u8_to_int(pat[p + 3]);
+    if (value::u8_to_int(src[s]) != b) { return -1; };
+    var[mut] cont: int = 1;
+    var[mut] idx: int = s + 1;
+    var slen: int = .len(src);
+    while (idx < slen) {
+        var c: int = value::u8_to_int(src[idx]);
+        if (c == e) {
+            cont = cont - 1;
+            if (cont == 0) { return idx + 1; };
+        } else if (c == b) {
+            cont = cont + 1;
+        };
+        idx = idx + 1;
+    };
+    return -1;
+};
+
+fun pat_match_capture(ms[bor]: MatchState, s: int, l: int): int / str = {
+    var cap_idx: int = l - 49; // '1' -> 0
+    if (cap_idx < 0 or cap_idx >= .len(ms.caps) or ms.caps[cap_idx].len == CAP_UNFINISHED) {
+        report "invalid capture index %" + std::fmt::int_to_str(cap_idx + 1);
+    };
+    var clen: int = ms.caps[cap_idx].len;
+    if (clen == CAP_POSITION) {
+        report "invalid capture index %" + std::fmt::int_to_str(cap_idx + 1);
+    };
+    var cinit: int = ms.caps[cap_idx].init;
+    if (.len(ms.src) - s < clen) { return -1; };
+    var[mut] i: int = 0;
+    while (i < clen) {
+        if (ms.src[cinit + i] != ms.src[s + i]) { return -1; };
+        i = i + 1;
+    };
+    return s + clen;
+};
+
+// Core backtracking pattern matcher; returns matched end offset or -1 on no match.
+pro pat_match_at(ms[mut, bor]: MatchState, s_in: int, p_in: int): int / str = {
+    ms.depth = ms.depth + 1;
+    if (ms.depth > PAT_MAX_DEPTH) {
+        ms.depth = ms.depth - 1;
+        report "pattern too complex";
+    };
+    var[mut] s: int = s_in;
+    var[mut] p: int = p_in;
+    var plen: int = .len(ms.pat);
+    var slen: int = .len(ms.src);
+
+    while (p < plen) {
+        ms.steps = ms.steps + 1;
+        if (ms.steps > PAT_MAX_STEPS) {
+            ms.depth = ms.depth - 1;
+            report "pattern too complex";
+        };
+        var pc: int = value::u8_to_int(ms.pat[p]);
+        if (pc == 40) {
+            // '(' start capture
+            var cap_idx: int = .len(ms.caps);
+            if (cap_idx >= PAT_MAX_CAPTURES) {
+                ms.depth = ms.depth - 1;
+                report "too many captures";
+            };
+            var is_pos: bol = p + 1 < plen and value::u8_to_int(ms.pat[p + 1]) == 41;
+            if (is_pos) {
+                ms.caps.push({ init = s, len = CAP_POSITION });
+                var res: int = pat_match_at(ms, s, p + 2) || on(e) { ms.depth = ms.depth - 1; report e; };
+                if (res < 0) { ms.caps.truncate(cap_idx); };
+                ms.depth = ms.depth - 1;
+                return res;
+            };
+            ms.caps.push({ init = s, len = CAP_UNFINISHED });
+            var res: int = pat_match_at(ms, s, p + 1) || on(e) { ms.depth = ms.depth - 1; report e; };
+            if (res < 0) { ms.caps.truncate(cap_idx); };
+            ms.depth = ms.depth - 1;
+            return res;
+        } else if (pc == 41) {
+            // ')' end capture
+            var ci: int = pat_capture_to_close([bor]ms) || on(e) { ms.depth = ms.depth - 1; report e; };
+            ms.caps[ci].len = s - ms.caps[ci].init;
+            var res: int = pat_match_at(ms, s, p + 1) || on(e) { ms.depth = ms.depth - 1; report e; };
+            if (res < 0) { ms.caps[ci].len = CAP_UNFINISHED; };
+            ms.depth = ms.depth - 1;
+            return res;
+        } else if (pc == 36 and p + 1 == plen) {
+            // '$' at end of pattern
+            ms.depth = ms.depth - 1;
+            if (s == slen) { return s; };
+            return -1;
+        } else if (pc == 37 and p + 1 < plen and value::u8_to_int(ms.pat[p + 1]) == 98) {
+            // %bxy balanced match
+            var ns: int = pat_match_balance([bor]ms.src, s, [bor]ms.pat, p) || on(e) { ms.depth = ms.depth - 1; report e; };
+            if (ns < 0) { ms.depth = ms.depth - 1; return -1; };
+            s = ns;
+            p = p + 4;
+        } else if (pc == 37 and p + 1 < plen and value::u8_to_int(ms.pat[p + 1]) == 102) {
+            // %f[set] frontier pattern
+            var fp: int = p + 2;
+            if (fp >= plen or value::u8_to_int(ms.pat[fp]) != 91) {
+                ms.depth = ms.depth - 1;
+                report "missing '[' after '%f' in pattern";
+            };
+            var ep: int = pat_class_end([bor]ms.pat, fp) || on(e) { ms.depth = ms.depth - 1; report e; };
+            var[mut] prev_c: int = 0;
+            if (s > 0) { prev_c = value::u8_to_int(ms.src[s - 1]); };
+            var[mut] cur_c: int = 0;
+            if (s < slen) { cur_c = value::u8_to_int(ms.src[s]); };
+            if (pat_match_bracket_class(prev_c, [bor]ms.pat, fp, ep) or not pat_match_bracket_class(cur_c, [bor]ms.pat, fp, ep)) {
+                ms.depth = ms.depth - 1;
+                return -1;
+            };
+            p = ep;
+        } else if (pc == 37 and p + 1 < plen and value::u8_to_int(ms.pat[p + 1]) >= 48 and value::u8_to_int(ms.pat[p + 1]) <= 57) {
+            // %1..%9 capture backreference
+            var cap_ch: int = value::u8_to_int(ms.pat[p + 1]);
+            var ns: int = pat_match_capture([bor]ms, s, cap_ch) || on(e) { ms.depth = ms.depth - 1; report e; };
+            if (ns < 0) { ms.depth = ms.depth - 1; return -1; };
+            s = ns;
+            p = p + 2;
+        } else {
+            var ep: int = pat_class_end([bor]ms.pat, p) || on(e) { ms.depth = ms.depth - 1; report e; };
+            var[mut] rep: int = 0;
+            if (ep < plen) { rep = value::u8_to_int(ms.pat[ep]); };
+            if (rep == 63) {
+                // '?' optional (greedy)
+                if (pat_single_match([bor]ms.src, s, [bor]ms.pat, p, ep)) {
+                    var res: int = pat_match_at(ms, s + 1, ep + 1) || on(e) { ms.depth = ms.depth - 1; report e; };
+                    if (res >= 0) { ms.depth = ms.depth - 1; return res; };
+                };
+                p = ep + 1;
+            } else if (rep == 42 or rep == 43) {
+                // '*' or '+' greedy
+                var[mut] i: int = 0;
+                while (pat_single_match([bor]ms.src, s + i, [bor]ms.pat, p, ep)) {
+                    i = i + 1;
+                };
+                var min_i: int = 0;
+                if (rep == 43) { min_i = 1; };
+                while (i >= min_i) {
+                    var res: int = pat_match_at(ms, s + i, ep + 1) || on(e) { ms.depth = ms.depth - 1; report e; };
+                    if (res >= 0) { ms.depth = ms.depth - 1; return res; };
+                    i = i - 1;
+                };
+                ms.depth = ms.depth - 1;
+                return -1;
+            } else if (rep == 45) {
+                // '-' lazy 0+
+                var[mut] cur_s: int = s;
+                while (true) {
+                    var res: int = pat_match_at(ms, cur_s, ep + 1) || on(e) { ms.depth = ms.depth - 1; report e; };
+                    if (res >= 0) { ms.depth = ms.depth - 1; return res; };
+                    if (pat_single_match([bor]ms.src, cur_s, [bor]ms.pat, p, ep)) {
+                        cur_s = cur_s + 1;
+                    } else {
+                        ms.depth = ms.depth - 1;
+                        return -1;
+                    };
+                };
+            } else {
+                if (not pat_single_match([bor]ms.src, s, [bor]ms.pat, p, ep)) {
+                    ms.depth = ms.depth - 1;
+                    return -1;
+                };
+                s = s + 1;
+                p = ep;
+            };
+        };
+    };
+    ms.depth = ms.depth - 1;
+    return s;
+};
+
+pro pat_search(v[mut, bor]: heap::Vm, src[bor]: vec[u8], pat[bor]: vec[u8], init_pos: int): MatchResult / str = {
+    var slen: int = .len(src);
+    var plen: int = .len(pat);
+    var anchor: bol = plen > 0 and value::u8_to_int(pat[0]) == 94;
+    var pstart: int = 0;
+    if (anchor) { pstart = 1; };
+    var[mut] s: int = init_pos;
+    if (s < 0) { s = 0; };
+    if (s > slen) {
+        return { matched = false, start_pos = 0, end_pos = 0, caps = {} };
+    };
+    while (s <= slen) {
+        var[mut] init_steps: int = 0;
+        if (v.fuel_enabled) {
+            if (v.fuel_remaining <= 0) { report "__LUNA_FUEL__"; };
+            if (v.fuel_remaining < PAT_MAX_STEPS) {
+                init_steps = PAT_MAX_STEPS - v.fuel_remaining;
+            };
+        };
+        var[mut] ms: MatchState = {
+            src = src,
+            pat = pat,
+            caps = {},
+            depth = 0,
+            steps = init_steps,
+        };
+        var[mut] match_err: str = "";
+        var res: int = pat_match_at([mut, bor]ms, s, pstart) || on(e) {
+            match_err = e;
+            0 - 2
+        };
+        if (.len(match_err) > 0) {
+            if (init_steps > 0 and match_err == "pattern too complex") {
+                v.fuel_remaining = 0;
+                report "__LUNA_FUEL__";
+            };
+            report match_err;
+        };
+        if (v.fuel_enabled) {
+            var used: int = (ms.steps - init_steps) + 1;
+            v.fuel_remaining = v.fuel_remaining - used;
+            if (v.fuel_remaining <= 0) { report "__LUNA_FUEL__"; };
+        };
+        if (res >= 0) {
+            // Check no unfinished captures remain.
+            var[mut] ci: int = 0;
+            while (ci < .len(ms.caps)) {
+                if (ms.caps[ci].len == CAP_UNFINISHED) {
+                    report "unfinished capture";
+                };
+                ci = ci + 1;
+            };
+            return { matched = true, start_pos = s, end_pos = res, caps = [mov]ms.caps };
+        };
+        if (anchor) { break; };
+        s = s + 1;
+    };
+    return { matched = false, start_pos = 0, end_pos = 0, caps = {} };
+};
+
+pro pat_push_captures(v[mut, bor]: heap::Vm, src[bor]: vec[u8], mr[bor]: MatchResult, default_whole: bol): vec[value::Value] = {
+    var[mut] out: vec[value::Value] = {};
+    var ncaps: int = .len(mr.caps);
+    if (ncaps == 0) {
+        if (default_whole) {
+            var sl: vec[u8] = value::bytes_slice(src, mr.start_pos, mr.end_pos);
+            var sid: int = heap::intern_bytes(v, [mov]sl);
+            out.push(value::Value::Str(sid));
+        };
+        return out;
+    };
+    var[mut] i: int = 0;
+    while (i < ncaps) {
+        var cl: int = mr.caps[i].len;
+        if (cl == CAP_POSITION) {
+            out.push(value::Value::Int(mr.caps[i].init + 1));
+        } else {
+            var sl: vec[u8] = value::bytes_slice(src, mr.caps[i].init, mr.caps[i].init + cl);
+            var sid: int = heap::intern_bytes(v, [mov]sl);
+            out.push(value::Value::Str(sid));
+        };
+        i = i + 1;
+    };
+    return out;
+};
+
+fun pat_plain_find(src[bor]: vec[u8], pat[bor]: vec[u8], init_pos: int): int = {
+    var slen: int = .len(src);
+    var plen: int = .len(pat);
+    if (init_pos > slen) { return -1; };
+    if (plen == 0) { return init_pos; };
+    if (init_pos + plen > slen) { return -1; };
+    var[mut] i: int = init_pos;
+    var limit: int = slen - plen;
+    while (i <= limit) {
+        var[mut] j: int = 0;
+        var[mut] ok: bol = true;
+        while (j < plen) {
+            if (src[i + j] != pat[j]) { ok = false; break; };
+            j = j + 1;
+        };
+        if (ok) { return i; };
+        i = i + 1;
+    };
+    return -1;
+};
+
+fun pat_has_specials(pat[bor]: vec[u8]): bol = {
+    var[mut] i: int = 0;
+    while (i < .len(pat)) {
+        var c: int = value::u8_to_int(pat[i]);
+        if (c == 94 or c == 36 or c == 42 or c == 43 or c == 63 or c == 46 or c == 40 or c == 41 or c == 91 or c == 37 or c == 45) {
+            return true;
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+// Expand string replacement template (`%0`, `%1..%9`, `%%`) into `out`.
+pro pat_apply_str_repl(out[mut, bor]: vec[u8], src[bor]: vec[u8], repl[bor]: vec[u8], mr[bor]: MatchResult): int / str = {
+    var rlen: int = .len(repl);
+    var[mut] i: int = 0;
+    while (i < rlen) {
+        var c: int = value::u8_to_int(repl[i]);
+        if (c != 37) {
+            out.push(repl[i]);
+            i = i + 1;
+        } else {
+            i = i + 1;
+            if (i >= rlen) { report "invalid use of '%' in replacement string"; };
+            var nc: int = value::u8_to_int(repl[i]);
+            if (nc == 37) {
+                out.push(value::to_u8(37));
+            } else if (nc == 48) {
+                var sl: vec[u8] = value::bytes_slice(src, mr.start_pos, mr.end_pos);
+                value::bytes_push_vec(out, [bor]sl);
+            } else if (nc >= 49 and nc <= 57) {
+                var idx: int = nc - 49;
+                if (idx == 0 and .len(mr.caps) == 0) {
+                    var sl: vec[u8] = value::bytes_slice(src, mr.start_pos, mr.end_pos);
+                    value::bytes_push_vec(out, [bor]sl);
+                } else if (idx >= .len(mr.caps)) {
+                    report "invalid capture index %" + std::fmt::int_to_str(idx + 1);
+                } else if (mr.caps[idx].len == CAP_POSITION) {
+                    var ps: vec[u8] = .str_bytes(std::fmt::int_to_str(mr.caps[idx].init + 1));
+                    value::bytes_push_vec(out, [bor]ps);
+                } else {
+                    var sl: vec[u8] = value::bytes_slice(src, mr.caps[idx].init, mr.caps[idx].init + mr.caps[idx].len);
+                    value::bytes_push_vec(out, [bor]sl);
+                };
+            } else {
+                report "invalid use of '%' in replacement string";
+            };
+            i = i + 1;
+        };
+    };
+    return 0;
+};
+
+// string.find(s, pattern [, init [, plain]])
+pro str_find_impl(v[mut, bor]: heap::Vm, tid: int, base: int, argc: int, ret_dest: int): vm::NativeOutcome = {
+    var src: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "find") || on(e) { return ret_err(e); };
+    var pat: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 1, "find") || on(e) { return ret_err(e); };
+    var slen: int = .len(src);
+    var init_raw: int = opt_int_arg([bor]v, tid, base, argc, 2, 1, "find") || on(e) { return ret_err(e); };
+    var init: int = lua_pos_rel(init_raw, slen);
+    if (init > slen) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+    var plain: bol = argc >= 4 and value::is_truthy([bor]v.threads[tid].stack[base + 3]);
+    if (plain or not pat_has_specials([bor]pat)) {
+        var pos: int = pat_plain_find([bor]src, [bor]pat, init);
+        if (pos < 0) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+        return ret_two(v, tid, ret_dest, value::Value::Int(pos + 1), value::Value::Int(pos + .len(pat)));
+    };
+    var mr: MatchResult = pat_search(v, [bor]src, [bor]pat, init) || on(e) {
+        if (e == "__LUNA_FUEL__") { return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit)); };
+        return ret_err(e);
+    };
+    if (not mr.matched) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+    var[mut] out: vec[value::Value] = { value::Value::Int(mr.start_pos + 1), value::Value::Int(mr.end_pos) };
+    var caps: vec[value::Value] = pat_push_captures(v, [bor]src, [bor]mr, false);
+    var[mut] i: int = 0;
+    while (i < .len(caps)) { out.push(caps[i]); i = i + 1; };
+    return ret_vals(v, tid, ret_dest, [bor]out);
+};
+
+// string.match(s, pattern [, init])
+pro str_match_impl(v[mut, bor]: heap::Vm, tid: int, base: int, argc: int, ret_dest: int): vm::NativeOutcome = {
+    var src: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "match") || on(e) { return ret_err(e); };
+    var pat: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 1, "match") || on(e) { return ret_err(e); };
+    var slen: int = .len(src);
+    var init_raw: int = opt_int_arg([bor]v, tid, base, argc, 2, 1, "match") || on(e) { return ret_err(e); };
+    var init: int = lua_pos_rel(init_raw, slen);
+    if (init > slen) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+    var mr: MatchResult = pat_search(v, [bor]src, [bor]pat, init) || on(e) {
+        if (e == "__LUNA_FUEL__") { return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit)); };
+        return ret_err(e);
+    };
+    if (not mr.matched) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+    var out: vec[value::Value] = pat_push_captures(v, [bor]src, [bor]mr, true);
+    return ret_vals(v, tid, ret_dest, [bor]out);
+};
+
+// string.gmatch(s, pattern [, init]) -> returns closure with upvalues [src_str, pat_str, pos_int, last_end_int]
+pro str_gmatch_impl(v[mut, bor]: heap::Vm, tid: int, base: int, argc: int, ret_dest: int): vm::NativeOutcome = {
+    var src: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "gmatch") || on(e) { return ret_err(e); };
+    var pat: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 1, "gmatch") || on(e) { return ret_err(e); };
+    var slen: int = .len(src);
+    var init_raw: int = opt_int_arg([bor]v, tid, base, argc, 2, 1, "gmatch") || on(e) { return ret_err(e); };
+    var init: int = lua_pos_rel(init_raw, slen);
+    var src_id: int = heap::intern_bytes(v, [mov]src);
+    var pat_id: int = heap::intern_bytes(v, [mov]pat);
+    var nid: int = heap::native_new(v, NK_STRING, STR_GMATCH_ITER, "gmatch", {});
+    v.callbacks[nid].upvalues = {
+        value::Value::Str(src_id),
+        value::Value::Str(pat_id),
+        value::Value::Int(init),
+        value::Value::Int(-1),
+    };
+    return ret_one(v, tid, ret_dest, value::Value::Native(nid));
+};
+
+pro str_gmatch_step(v[mut, bor]: heap::Vm, tid: int, native_id: int, ret_dest: int): vm::NativeOutcome = {
+    var src_v: value::Value = v.callbacks[native_id].upvalues[0];
+    var pat_v: value::Value = v.callbacks[native_id].upvalues[1];
+    var[mut] pos: int = 0;
+    when([bor]v.callbacks[native_id].upvalues[2]) { is(value::Value::Int(n)) { pos = n; } * {} };
+    var[mut] last_end: int = -1;
+    when([bor]v.callbacks[native_id].upvalues[3]) { is(value::Value::Int(n)) { last_end = n; } * {} };
+    var[mut] src_id: int = 0;
+    when([bor]src_v) { is(value::Value::Str(sid)) { src_id = sid; } * {} };
+    var[mut] pat_id: int = 0;
+    when([bor]pat_v) { is(value::Value::Str(sid)) { pat_id = sid; } * {} };
+    var src: vec[u8] = v.strings[src_id].bytes;
+    var pat: vec[u8] = v.strings[pat_id].bytes;
+    var slen: int = .len(src);
+
+    while (pos <= slen) {
+        var mr: MatchResult = pat_search(v, [bor]src, [bor]pat, pos) || on(e) {
+            if (e == "__LUNA_FUEL__") { return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit)); };
+            return ret_err(e);
+        };
+        if (not mr.matched) {
+            v.callbacks[native_id].upvalues[2] = value::Value::Int(slen + 1);
+            return ret_one(v, tid, ret_dest, value::Value::Nil);
+        };
+        if (mr.end_pos == mr.start_pos and mr.end_pos == last_end) {
+            pos = mr.end_pos + 1;
+        } else {
+            var next_pos: int = mr.end_pos;
+            v.callbacks[native_id].upvalues[2] = value::Value::Int(next_pos);
+            v.callbacks[native_id].upvalues[3] = value::Value::Int(mr.end_pos);
+            var out: vec[value::Value] = pat_push_captures(v, [bor]src, [bor]mr, true);
+            return ret_vals(v, tid, ret_dest, [bor]out);
+        };
+    };
+    return ret_one(v, tid, ret_dest, value::Value::Nil);
+};
+
+// Stackless continuation driver for string.gsub with function replacement.
+// Frame fields:
+//   cont_val = repl_fn
+//   cont_val2 = Val::Str(src_id)
+//   cont_list = { Val::Str(pat_id) }
+//   cont_ints = { pos, last_end, count, max_n, anchor, match_start, match_end }
+//   cont_bytes = accumulated output bytes
+//   cont_c = state (0 = start/next match, 1 = received function result at frame.base)
+pro resume_gsub_cont(v[mut, bor]: heap::Vm, tid: int, ret_dest: int): vm::NativeOutcome = {
+    var top_i: int = .len(v.threads[tid].frames) - 1;
+    var cstate: int = v.threads[tid].frames[top_i].cont_c;
+    var mbase: int = v.threads[tid].frames[top_i].base;
+    var repl_fn: value::Value = v.threads[tid].frames[top_i].cont_val;
+    var[mut] src_id: int = 0;
+    when([bor]v.threads[tid].frames[top_i].cont_val2) { is(value::Value::Str(sid)) { src_id = sid; } * {} };
+    var[mut] pat_id: int = 0;
+    when([bor]v.threads[tid].frames[top_i].cont_list[0]) { is(value::Value::Str(sid)) { pat_id = sid; } * {} };
+    var src: vec[u8] = v.strings[src_id].bytes;
+    var pat: vec[u8] = v.strings[pat_id].bytes;
+    var slen: int = .len(src);
+
+    var[mut] pos: int = v.threads[tid].frames[top_i].cont_ints[0];
+    var[mut] last_end: int = v.threads[tid].frames[top_i].cont_ints[1];
+    var[mut] count: int = v.threads[tid].frames[top_i].cont_ints[2];
+    var max_n: int = v.threads[tid].frames[top_i].cont_ints[3];
+    var anchor: bol = v.threads[tid].frames[top_i].cont_ints[4] != 0;
+    var[mut] m_start: int = v.threads[tid].frames[top_i].cont_ints[5];
+    var[mut] m_end: int = v.threads[tid].frames[top_i].cont_ints[6];
+
+    if (cstate == 1) {
+        var[mut] fres: value::Value = value::Value::Nil;
+        if (mbase < .len(v.threads[tid].stack)) {
+            fres = v.threads[tid].stack[mbase];
+        };
+        if (not value::is_truthy([bor]fres)) {
+            var sl: vec[u8] = value::bytes_slice([bor]src, m_start, m_end);
+            var cur_len: int = .len(v.threads[tid].frames[top_i].cont_bytes);
+            if (cur_len + .len(sl) > value::MAX_STRING_LEN) {
+                return ret_err("result string too long");
+            };
+            value::bytes_push_vec([mut, bor]v.threads[tid].frames[top_i].cont_bytes, [bor]sl);
+        } else {
+            var rbo: opt[vec[u8]] = vm::value_to_concat_bytes([bor]v, [bor]fres);
+            when(rbo) {
+                on(rb) {
+                    var cur_len: int = .len(v.threads[tid].frames[top_i].cont_bytes);
+                    if (cur_len + .len(rb) > value::MAX_STRING_LEN) {
+                        return ret_err("result string too long");
+                    };
+                    value::bytes_push_vec([mut, bor]v.threads[tid].frames[top_i].cont_bytes, [bor]rb);
+                }
+                * {
+                    return ret_err("invalid replacement value (a " + value::type_name([bor]fres) + ")");
+                }
+            };
+        };
+        count = count + 1;
+        last_end = m_end;
+        if (m_end > m_start) {
+            pos = m_end;
+        } else if (pos < slen) {
+            v.threads[tid].frames[top_i].cont_bytes.push(src[pos]);
+            pos = pos + 1;
+        } else {
+            pos = slen + 1;
+        };
+    };
+
+    var pstart: int = 0;
+    if (anchor) { pstart = 1; };
+
+    while (count < max_n and pos <= slen and not (anchor and count > 0)) {
+        if (v.fuel_enabled) {
+            if (v.fuel_remaining <= 0) {
+                return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit));
+            };
+            v.fuel_remaining = v.fuel_remaining - 1;
+        };
+        var[mut] ms: MatchState = {
+            src = src,
+            pat = pat,
+            caps = {},
+            depth = 0,
+            steps = 0,
+        };
+        var res: int = pat_match_at([mut, bor]ms, pos, pstart) || on(e) { return ret_err(e); };
+        if (v.fuel_enabled and ms.steps > 0) {
+            v.fuel_remaining = v.fuel_remaining - ms.steps;
+            if (v.fuel_remaining <= 0) {
+                return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit));
+            };
+        };
+        if (res >= 0 and res != last_end) {
+            var[mut] ci: int = 0;
+            while (ci < .len(ms.caps)) {
+                if (ms.caps[ci].len == CAP_UNFINISHED) { return ret_err("unfinished capture"); };
+                ci = ci + 1;
+            };
+            var mr: MatchResult = { matched = true, start_pos = pos, end_pos = res, caps = [mov]ms.caps };
+            var fargs: vec[value::Value] = pat_push_captures(v, [bor]src, [bor]mr, true);
+            var[mut] is_tbl_repl: bol = false;
+            when([bor]repl_fn) { is(value::Value::Table(_)) { is_tbl_repl = true; } * {} };
+            if (is_tbl_repl) {
+                var mo: vm::MetaOutcome = vm::meta_index([bor]v, repl_fn, fargs[0]) || on(e) { return ret_err(e); };
+                when([bor]mo) {
+                    is(vm::MetaOutcome::Done(mv)) {
+                        if (not value::is_truthy([bor]mv)) {
+                            var sl: vec[u8] = value::bytes_slice([bor]src, pos, res);
+                            value::bytes_push_vec([mut, bor]v.threads[tid].frames[top_i].cont_bytes, [bor]sl);
+                        } else {
+                            var rbo: opt[vec[u8]] = vm::value_to_concat_bytes([bor]v, [bor]mv);
+                            when(rbo) {
+                                on(rb) { value::bytes_push_vec([mut, bor]v.threads[tid].frames[top_i].cont_bytes, [bor]rb); }
+                                * { return ret_err("invalid replacement value (a " + value::type_name([bor]mv) + ")"); }
+                            };
+                        };
+                        count = count + 1;
+                        last_end = res;
+                        if (res > pos) {
+                            pos = res;
+                        } else if (pos < slen) {
+                            v.threads[tid].frames[top_i].cont_bytes.push(src[pos]);
+                            pos = pos + 1;
+                        } else {
+                            pos = slen + 1;
+                        };
+                    }
+                    is(vm::MetaOutcome::Call(mc)) {
+                        v.threads[tid].frames[top_i].cont_ints[0] = pos;
+                        v.threads[tid].frames[top_i].cont_ints[1] = last_end;
+                        v.threads[tid].frames[top_i].cont_ints[2] = count;
+                        v.threads[tid].frames[top_i].cont_ints[5] = pos;
+                        v.threads[tid].frames[top_i].cont_ints[6] = res;
+                        v.threads[tid].frames[top_i].cont_c = 1;
+                        var mcf: value::Value = mc.func;
+                        var _pc: int = vm::push_call_frame(v, tid, mcf, [bor]mc.args, mbase, 1, false) || on(e) {
+                            return ret_err(e);
+                        };
+                        return vm::NativeOutcome::PushedFrame;
+                    }
+                    * {}
+                };
+            } else {
+                v.threads[tid].frames[top_i].cont_ints[0] = pos;
+                v.threads[tid].frames[top_i].cont_ints[1] = last_end;
+                v.threads[tid].frames[top_i].cont_ints[2] = count;
+                v.threads[tid].frames[top_i].cont_ints[5] = pos;
+                v.threads[tid].frames[top_i].cont_ints[6] = res;
+                v.threads[tid].frames[top_i].cont_c = 1;
+                var _pc: int = vm::push_call_frame(v, tid, repl_fn, [bor]fargs, mbase, 1, false) || on(e) {
+                    return ret_err(e);
+                };
+                return vm::NativeOutcome::PushedFrame;
+            };
+        } else if (pos < slen) {
+            v.threads[tid].frames[top_i].cont_bytes.push(src[pos]);
+            pos = pos + 1;
+        } else {
+            pos = slen + 1;
+        };
+        if (anchor) { break; };
+    };
+
+    if (pos < slen) {
+        var tail: vec[u8] = value::bytes_slice([bor]src, pos, slen);
+        value::bytes_push_vec([mut, bor]v.threads[tid].frames[top_i].cont_bytes, [bor]tail);
+    };
+    var final_bytes: vec[u8] = v.threads[tid].frames[top_i].cont_bytes;
+    var out_sid: int = heap::intern_bytes(v, [mov]final_bytes);
+    return ret_two(v, tid, ret_dest, value::Value::Str(out_sid), value::Value::Int(count));
+};
+
+// string.gsub(s, pattern, repl [, n])
+pro str_gsub_impl(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    native_id: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): vm::NativeOutcome = {
+    var src: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "gsub") || on(e) { return ret_err(e); };
+    var pat: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 1, "gsub") || on(e) { return ret_err(e); };
+    var repl_v: value::Value = arg_at([bor]v, tid, base, argc, 2);
+    var slen: int = .len(src);
+    var max_n: int = opt_int_arg([bor]v, tid, base, argc, 3, slen + 1, "gsub") || on(e) { return ret_err(e); };
+    var anchor: bol = .len(pat) > 0 and value::u8_to_int(pat[0]) == 94;
+    var pstart: int = 0;
+    if (anchor) { pstart = 1; };
+
+    // Determine replacement kind: string/number, table, or callable.
+    var[mut] is_str_repl: bol = false;
+    var[mut] repl_bytes: vec[u8] = {};
+    var[mut] repl_tbl: int = -1;
+    var[mut] is_fn_repl: bol = false;
+    when([bor]repl_v) {
+        is(value::Value::Str(rsid)) { is_str_repl = true; repl_bytes = v.strings[rsid].bytes; }
+        is(value::Value::Int(ri)) { is_str_repl = true; repl_bytes = .str_bytes(std::fmt::int_to_str(ri)); }
+        is(value::Value::Float(rf)) { is_str_repl = true; repl_bytes = .str_bytes(value::format_lua_float(rf, v.functional)); }
+        is(value::Value::Table(rtid)) { repl_tbl = rtid; }
+        is(value::Value::Closure(_)) { is_fn_repl = true; }
+        is(value::Value::Native(_)) { is_fn_repl = true; }
+        * {
+            return ret_err("bad argument #3 to 'gsub' (string/function/table expected, got " + value::type_name([bor]repl_v) + ")");
+        }
+    };
+
+    if (is_fn_repl) {
+        var src_id: int = heap::intern_bytes(v, [mov]src);
+        var pat_id: int = heap::intern_bytes(v, [mov]pat);
+        var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+        var mbase: int = .len(v.threads[tid].stack);
+        var[mut] gfr: heap::CallFrame = heap::default_frame();
+        gfr.kind = heap::FRAME_GSUB_CONT;
+        gfr.native_id = native_id;
+        gfr.base = mbase;
+        gfr.return_dest = ret_dest;
+        gfr.expected_results = exp_ret;
+        gfr.cont_val = repl_v;
+        gfr.cont_val2 = value::Value::Str(src_id);
+        gfr.cont_list = { value::Value::Str(pat_id) };
+        var anc_i: int = 0;
+        if (anchor) { anc_i = 1; };
+        gfr.cont_ints = { 0, -1, 0, max_n, anc_i, 0, 0 };
+        gfr.cont_c = 0;
+        v.threads[tid].frames.push([mov]gfr);
+        return vm::NativeOutcome::PushedFrame;
+    };
+
+    // Synchronous loop for string and table replacements.
+    var[mut] out: vec[u8] = {};
+    var[mut] pos: int = 0;
+    var[mut] last_end: int = -1;
+    var[mut] count: int = 0;
+
+    while (count < max_n and pos <= slen and not (anchor and count > 0)) {
+        if (v.fuel_enabled) {
+            if (v.fuel_remaining <= 0) {
+                return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit));
+            };
+            v.fuel_remaining = v.fuel_remaining - 1;
+        };
+        var[mut] ms: MatchState = {
+            src = src,
+            pat = pat,
+            caps = {},
+            depth = 0,
+            steps = 0,
+        };
+        var res: int = pat_match_at([mut, bor]ms, pos, pstart) || on(e) { return ret_err(e); };
+        if (v.fuel_enabled and ms.steps > 0) {
+            v.fuel_remaining = v.fuel_remaining - ms.steps;
+            if (v.fuel_remaining <= 0) {
+                return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit));
+            };
+        };
+        if (res >= 0 and res != last_end) {
+            var[mut] ci: int = 0;
+            while (ci < .len(ms.caps)) {
+                if (ms.caps[ci].len == CAP_UNFINISHED) { return ret_err("unfinished capture"); };
+                ci = ci + 1;
+            };
+            var mr: MatchResult = { matched = true, start_pos = pos, end_pos = res, caps = [mov]ms.caps };
+            if (is_str_repl) {
+                var _a: int = pat_apply_str_repl([mut, bor]out, [bor]src, [bor]repl_bytes, [bor]mr) || on(e) { return ret_err(e); };
+            } else {
+                var caps: vec[value::Value] = pat_push_captures(v, [bor]src, [bor]mr, true);
+                var key: value::Value = caps[0];
+                var mo: vm::MetaOutcome = vm::meta_index([bor]v, value::Value::Table(repl_tbl), key) || on(e) { return ret_err(e); };
+                var[mut] got: value::Value = value::Value::Nil;
+                when([bor]mo) {
+                    is(vm::MetaOutcome::Done(mv)) { got = mv; }
+                    is(vm::MetaOutcome::Call(mc)) {
+                        var src_id: int = heap::intern_bytes(v, [mov]src);
+                        var pat_id: int = heap::intern_bytes(v, [mov]pat);
+                        var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+                        var mbase: int = .len(v.threads[tid].stack);
+                        var[mut] gfr: heap::CallFrame = heap::default_frame();
+                        gfr.kind = heap::FRAME_GSUB_CONT;
+                        gfr.native_id = native_id;
+                        gfr.base = mbase;
+                        gfr.return_dest = ret_dest;
+                        gfr.expected_results = exp_ret;
+                        gfr.cont_val = value::Value::Table(repl_tbl);
+                        gfr.cont_val2 = value::Value::Str(src_id);
+                        gfr.cont_list = { value::Value::Str(pat_id) };
+                        var anc_i: int = 0;
+                        if (anchor) { anc_i = 1; };
+                        gfr.cont_ints = { pos, last_end, count, max_n, anc_i, pos, res };
+                        gfr.cont_bytes = [mov]out;
+                        gfr.cont_c = 1;
+                        v.threads[tid].frames.push([mov]gfr);
+                        var mcf: value::Value = mc.func;
+                        var _pc: int = vm::push_call_frame(v, tid, mcf, [bor]mc.args, mbase, 1, false) || on(e) {
+                            return ret_err(e);
+                        };
+                        return vm::NativeOutcome::PushedFrame;
+                    }
+                    * {}
+                };
+                if (not value::is_truthy([bor]got)) {
+                    var sl: vec[u8] = value::bytes_slice([bor]src, pos, res);
+                    value::bytes_push_vec([mut, bor]out, [bor]sl);
+                } else {
+                    var rbo: opt[vec[u8]] = vm::value_to_concat_bytes([bor]v, [bor]got);
+                    when(rbo) {
+                        on(rb) { value::bytes_push_vec([mut, bor]out, [bor]rb); }
+                        * { return ret_err("invalid replacement value (a " + value::type_name([bor]got) + ")"); }
+                    };
+                };
+            };
+            if (.len(out) > value::MAX_STRING_LEN) { return ret_err("result string too long"); };
+            if (v.memory_limit > 0 and (v.mem_bytes - v.mem_base_bytes) + .len(out) > v.memory_limit) {
+                if (v.gc_running) { heap::gc_collect(v); };
+                if ((v.mem_bytes - v.mem_base_bytes) + .len(out) > v.memory_limit) {
+                    return vm::NativeOutcome::Raise(value::make_err_memory(v.memory_limit));
+                };
+            };
+            count = count + 1;
+            last_end = res;
+            if (res > pos) {
+                pos = res;
+            } else if (pos < slen) {
+                out.push(src[pos]);
+                pos = pos + 1;
+            } else {
+                pos = slen + 1;
+            };
+        } else if (pos < slen) {
+            out.push(src[pos]);
+            pos = pos + 1;
+        } else {
+            pos = slen + 1;
+        };
+        if (anchor) { break; };
+    };
+
+    if (pos < slen) {
+        var tail: vec[u8] = value::bytes_slice([bor]src, pos, slen);
+        value::bytes_push_vec([mut, bor]out, [bor]tail);
+    };
+    var out_sid: int = heap::intern_bytes(v, [mov]out);
+    return ret_two(v, tid, ret_dest, value::Value::Str(out_sid), value::Value::Int(count));
+};

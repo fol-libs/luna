@@ -1,0 +1,577 @@
+// Lua 5.4 metamethod lookup, arithmetic/bitwise/comparison fast paths, and value coercion.
+
+use std: pkg = {"std"};
+
+typ[exp] MetaCallInfo: rec = {
+    func: value::Value,
+    args: vec[value::Value],
+};
+
+typ[exp] MetaOutcome: ent = {
+    con Done: value::Value;
+    con DoneBool: bol;
+    con Call: MetaCallInfo;
+};
+
+// Return metatable TableId for any Lua value, or -1 if none.
+fun[exp] get_metatable_id(vm[bor]: heap::Vm, v[bor]: value::Value): int = {
+    when(v) {
+        is(value::Value::Table(tid)) { return vm.tables[tid].metatable; }
+        is(value::Value::UserData(uid)) { return vm.userdata[uid].metatable; }
+        is(value::Value::Str(_)) { return vm.string_mt; }
+        * { return -1; }
+    };
+};
+
+// Look up a metamethod by MM_* index on a value.
+fun[exp] get_meta_field(vm[bor]: heap::Vm, v[bor]: value::Value, mm: int): value::Value = {
+    var mt: int = get_metatable_id(vm, v);
+    if (mt < 0) { return value::Value::Nil; };
+    var key_sid: int = vm.meta_str_ids[mm];
+    return heap::table_raw_get_str(vm, mt, key_sid);
+};
+
+// Coerce value to numeric (Int or Float) via Lua 5.4 string-to-number rules.
+fun[exp] coerce_numeric(vm[bor]: heap::Vm, v[bor]: value::Value): opt[value::Value] = {
+    when(v) {
+        is(value::Value::Int(i)) { return value::Value::Int(i); }
+        is(value::Value::Float(f)) { return value::Value::Float(f); }
+        is(value::Value::Str(sid)) {
+            return value::parse_lua_number([bor]vm.strings[sid].bytes);
+        }
+        * { return nil; }
+    };
+};
+
+fun[exp] coerce_float(vm[bor]: heap::Vm, v[bor]: value::Value): opt[flt] = {
+    var num: opt[value::Value] = coerce_numeric(vm, v);
+    when(num) {
+        on(nv) {
+            when([bor]nv) {
+                is(value::Value::Int(i)) { return .int_to_flt(i); }
+                is(value::Value::Float(f)) { return f; }
+                * { return nil; }
+            };
+        }
+        * { return nil; }
+    };
+};
+
+fun[exp] coerce_float_or(vm[bor]: heap::Vm, v[bor]: value::Value, fallback: flt): flt = {
+    var opt_f: opt[flt] = coerce_float(vm, v);
+    when(opt_f) {
+        on(fv) { return fv; }
+        * { return fallback; }
+    };
+};
+fun[exp] coerce_int_strict(v[bor]: value::Value): opt[int] = {
+    when(v) {
+        is(value::Value::Int(i)) { return i; }
+        is(value::Value::Float(f)) { return value::flt_to_exact_int(f); }
+        * { return nil; }
+    };
+};
+
+fun[exp] coerce_int_loose(vm[bor]: heap::Vm, v[bor]: value::Value): opt[int] = {
+    var num: opt[value::Value] = coerce_numeric(vm, v);
+    when(num) {
+        on(nv) { return coerce_int_strict([bor]nv); }
+        * { return nil; }
+    };
+};
+
+// Format value as string without invoking __tostring (honors __name and functional mode).
+fun[exp] value_to_string_raw(vm[bor]: heap::Vm, v[bor]: value::Value): str = {
+    when(v) {
+        is(value::Value::Nil) { return "nil"; }
+        is(value::Value::Bool(b)) {
+            if (b) { return "true"; };
+            return "false";
+        }
+        is(value::Value::Int(i)) { return std::fmt::int_to_str(i); }
+        is(value::Value::Float(f)) { return value::format_lua_float(f, vm.functional); }
+        is(value::Value::Str(sid)) { return heap::str_to_str(vm, sid); }
+        is(value::Value::Table(tid)) {
+            var[mut] label: str = "table";
+            var name_mm: value::Value = get_meta_field(vm, v, value::MM_NAME);
+            when([bor]name_mm) {
+                is(value::Value::Str(nsid)) { label = heap::str_to_str(vm, nsid); }
+                * {}
+            };
+            if (vm.functional) { return label; };
+            return label + ": 0x" + value::int_to_hex(tid + 4096, false);
+        }
+        is(value::Value::Closure(cid)) {
+            if (vm.functional) { return "function"; };
+            return "function: 0x" + value::int_to_hex(cid + 65536, false);
+        }
+        is(value::Value::Native(nid)) {
+            if (vm.functional) { return "function"; };
+            return "function: 0x" + value::int_to_hex(nid + 131072, false);
+        }
+        is(value::Value::Thread(tid)) {
+            if (vm.functional) { return "thread"; };
+            return "thread: 0x" + value::int_to_hex(tid + 196608, false);
+        }
+        is(value::Value::UserData(uid)) {
+            var[mut] label: str = "userdata";
+            var name_mm: value::Value = get_meta_field(vm, v, value::MM_NAME);
+            when([bor]name_mm) {
+                is(value::Value::Str(nsid)) { label = heap::str_to_str(vm, nsid); }
+                * {}
+            };
+            if (vm.functional) { return label; };
+            return label + ": 0x" + value::int_to_hex(uid + 262144, false);
+        }
+    };
+};
+
+// Format value to raw byte sequence for concatenation (nil if not string/number).
+fun[exp] value_to_concat_bytes(vm[bor]: heap::Vm, v[bor]: value::Value): opt[vec[u8]] = {
+    when(v) {
+        is(value::Value::Str(sid)) { return vm.strings[sid].bytes; }
+        is(value::Value::Int(i)) { return .str_bytes(std::fmt::int_to_str(i)); }
+        is(value::Value::Float(f)) { return .str_bytes(value::format_lua_float(f, vm.functional)); }
+        * { return nil; }
+    };
+};
+
+// Follow table/__index chain up to MAX_META_CHAIN links.
+fun[exp] meta_index(vm[bor]: heap::Vm, target: value::Value, key: value::Value): MetaOutcome / str = {
+    var[mut] cur: value::Value = target;
+    var[mut] steps: int = 0;
+    while (steps < heap::MAX_META_CHAIN) {
+        var[mut] raw_hit: bol = false;
+        var[mut] raw_val: value::Value = value::Value::Nil;
+        when([bor]cur) {
+            is(value::Value::Table(tid)) {
+                raw_val = heap::table_raw_get(vm, tid, key);
+                if (not value::is_nil([bor]raw_val)) {
+                    raw_hit = true;
+                };
+            }
+            * {}
+        };
+        if (raw_hit) {
+            return MetaOutcome::Done(raw_val);
+        };
+        var mm: value::Value = get_meta_field(vm, [bor]cur, value::MM_INDEX);
+        if (value::is_nil([bor]mm)) {
+            when([bor]cur) {
+                is(value::Value::Table(_)) { return MetaOutcome::Done(value::Value::Nil); }
+                * { report "attempt to index a " + value::type_name([bor]cur) + " value"; }
+            };
+        };
+        when([bor]mm) {
+            is(value::Value::Table(_)) {
+                cur = mm;
+            }
+            is(value::Value::Closure(_)) {
+                return MetaOutcome::Call({ func = mm, args = { cur, key } });
+            }
+            is(value::Value::Native(_)) {
+                return MetaOutcome::Call({ func = mm, args = { cur, key } });
+            }
+            * {
+                var inner_call: value::Value = get_meta_field(vm, [bor]mm, value::MM_CALL);
+                if (not value::is_nil([bor]inner_call)) {
+                    return MetaOutcome::Call({ func = mm, args = { cur, key } });
+                };
+                cur = mm;
+            }
+        };
+        steps = steps + 1;
+    };
+    report "'__index' chain too long; possible loop";
+};
+
+// Follow table/__newindex chain up to MAX_META_CHAIN links.
+pro[exp] meta_newindex(vm[mut, bor]: heap::Vm, target: value::Value, key: value::Value, v: value::Value): MetaOutcome / str = {
+    var[mut] cur: value::Value = target;
+    var[mut] steps: int = 0;
+    while (steps < heap::MAX_META_CHAIN) {
+        var[mut] handled: bol = false;
+        when([bor]cur) {
+            is(value::Value::Table(tid)) {
+                if (not vm.tables[tid].intercept_all) {
+                    var existing: value::Value = heap::table_raw_get([bor]vm, tid, key);
+                    if (not value::is_nil([bor]existing)) {
+                        var _s: int = heap::table_raw_set(vm, tid, key, v) || report;
+                        handled = true;
+                    };
+                };
+            }
+            * {}
+        };
+        if (handled) {
+            return MetaOutcome::Done(value::Value::Nil);
+        };
+        var mm: value::Value = get_meta_field([bor]vm, [bor]cur, value::MM_NEWINDEX);
+        if (value::is_nil([bor]mm)) {
+            when([bor]cur) {
+                is(value::Value::Table(tid)) {
+                    var _s: int = heap::table_raw_set(vm, tid, key, v) || report;
+                    return MetaOutcome::Done(value::Value::Nil);
+                }
+                * { report "attempt to index a " + value::type_name([bor]cur) + " value"; }
+            };
+        };
+        when([bor]mm) {
+            is(value::Value::Table(_)) {
+                cur = mm;
+            }
+            is(value::Value::Closure(_)) {
+                return MetaOutcome::Call({ func = mm, args = { cur, key, v } });
+            }
+            is(value::Value::Native(_)) {
+                return MetaOutcome::Call({ func = mm, args = { cur, key, v } });
+            }
+            * {
+                var inner_call: value::Value = get_meta_field([bor]vm, [bor]mm, value::MM_CALL);
+                if (not value::is_nil([bor]inner_call)) {
+                    return MetaOutcome::Call({ func = mm, args = { cur, key, v } });
+                };
+                cur = mm;
+            }
+        };
+        steps = steps + 1;
+    };
+    report "'__newindex' chain too long; possible loop";
+};
+
+// Try binary metamethod on lhs then rhs.
+fun try_bin_meta(vm[bor]: heap::Vm, a: value::Value, b: value::Value, mm: int): MetaOutcome / str = {
+    var m1: value::Value = get_meta_field(vm, [bor]a, mm);
+    if (not value::is_nil([bor]m1)) {
+        return MetaOutcome::Call({ func = m1, args = { a, b } });
+    };
+    var m2: value::Value = get_meta_field(vm, [bor]b, mm);
+    if (not value::is_nil([bor]m2)) {
+        return MetaOutcome::Call({ func = m2, args = { a, b } });
+    };
+    report "attempt to " + value::meta_verb(mm) + " a " + value::type_name([bor]a) + " value with a " + value::type_name([bor]b) + " value";
+};
+
+// Binary arithmetic (+, -, *, /, //, %, ^).
+fun[exp] meta_arith(vm[bor]: heap::Vm, a: value::Value, b: value::Value, mm: int): MetaOutcome / str = {
+    var na_opt: opt[value::Value] = coerce_numeric(vm, [bor]a);
+    var nb_opt: opt[value::Value] = coerce_numeric(vm, [bor]b);
+    var[mut] has_both: bol = false;
+    var[mut] na: value::Value = value::Value::Nil;
+    var[mut] nb: value::Value = value::Value::Nil;
+    when(na_opt) {
+        on(va) {
+            when(nb_opt) {
+                on(vb) { na = va; nb = vb; has_both = true; }
+                * {}
+            };
+        }
+        * {}
+    };
+    if (not has_both) {
+        var res: MetaOutcome = try_bin_meta(vm, a, b, mm) || report;
+        return res;
+    };
+    // Float-always operators: / and ^
+    if (mm == value::MM_DIV or mm == value::MM_POW) {
+        var fa: flt = coerce_float_or(vm, [bor]na, 0.0);
+        var fb: flt = coerce_float_or(vm, [bor]nb, 0.0);
+        var[mut] out_f: flt = 0.0;
+        if (mm == value::MM_DIV) { out_f = fa / fb; }
+        else { out_f = fa ^ fb; };
+        if (vm.functional) { out_f = value::normalize_nan(out_f); };
+        return MetaOutcome::Done(value::Value::Float(out_f));
+    };
+    // Integer fast path when both operands are integers.
+    var[mut] both_int: bol = false;
+    var[mut] ia: int = 0;
+    var[mut] ib: int = 0;
+    when([bor]na) {
+        is(value::Value::Int(va)) {
+            when([bor]nb) {
+                is(value::Value::Int(vb)) { ia = va; ib = vb; both_int = true; }
+                * {}
+            };
+        }
+        * {}
+    };
+    if (both_int) {
+        if (mm == value::MM_ADD) { return MetaOutcome::Done(value::Value::Int(.wrapping_add(ia, ib))); }
+        else if (mm == value::MM_SUB) { return MetaOutcome::Done(value::Value::Int(.wrapping_sub(ia, ib))); }
+        else if (mm == value::MM_MUL) { return MetaOutcome::Done(value::Value::Int(.wrapping_mul(ia, ib))); }
+        else if (mm == value::MM_IDIV) {
+            var q: int = value::int_floor_div(ia, ib) || report;
+            return MetaOutcome::Done(value::Value::Int(q));
+        } else if (mm == value::MM_MOD) {
+            var r: int = value::int_floor_mod(ia, ib) || report;
+            return MetaOutcome::Done(value::Value::Int(r));
+        };
+    };
+    // Float fallback.
+    var fa: flt = coerce_float_or(vm, [bor]na, 0.0);
+    var fb: flt = coerce_float_or(vm, [bor]nb, 0.0);
+    var[mut] out_f: flt = 0.0;
+    if (mm == value::MM_ADD) { out_f = fa + fb; }
+    else if (mm == value::MM_SUB) { out_f = fa - fb; }
+    else if (mm == value::MM_MUL) { out_f = fa * fb; }
+    else if (mm == value::MM_IDIV) { out_f = .flt_floor_f(fa / fb); }
+    else if (mm == value::MM_MOD) { out_f = value::flt_floor_mod(fa, fb); };
+    if (vm.functional) { out_f = value::normalize_nan(out_f); };
+    return MetaOutcome::Done(value::Value::Float(out_f));
+};
+
+// Binary bitwise (&, |, ~, <<, >>) — Lua 5.4 rejects strings, accepts integral floats.
+fun[exp] meta_bitwise(vm[bor]: heap::Vm, a: value::Value, b: value::Value, mm: int): MetaOutcome / str = {
+    var ia_opt: opt[int] = coerce_int_strict([bor]a);
+    var ib_opt: opt[int] = coerce_int_strict([bor]b);
+    var[mut] has_both: bol = false;
+    var[mut] ia: int = 0;
+    var[mut] ib: int = 0;
+    when(ia_opt) {
+        on(va) {
+            when(ib_opt) {
+                on(vb) { ia = va; ib = vb; has_both = true; }
+                * {}
+            };
+        }
+        * {}
+    };
+    if (not has_both) {
+        // Only invoke metamethod if neither operand is a non-integral float, or check metamethod first.
+        var m1: value::Value = get_meta_field(vm, [bor]a, mm);
+        if (not value::is_nil([bor]m1)) {
+            return MetaOutcome::Call({ func = m1, args = { a, b } });
+        };
+        var m2: value::Value = get_meta_field(vm, [bor]b, mm);
+        if (not value::is_nil([bor]m2)) {
+            return MetaOutcome::Call({ func = m2, args = { a, b } });
+        };
+        // Distinguish "number has no integer representation" from type error.
+        var[mut] a_is_flt: bol = false;
+        var[mut] b_is_flt: bol = false;
+        when([bor]a) { is(value::Value::Float(_)) { a_is_flt = true; } * {} };
+        when([bor]b) { is(value::Value::Float(_)) { b_is_flt = true; } * {} };
+        if (a_is_flt or b_is_flt) {
+            report "number has no integer representation";
+        };
+        report "attempt to perform bitwise operation on a " + value::type_name([bor]a) + " value";
+    };
+    if (mm == value::MM_BAND) { return MetaOutcome::Done(value::Value::Int(.bit_and(ia, ib))); }
+    else if (mm == value::MM_BOR) { return MetaOutcome::Done(value::Value::Int(.bit_or(ia, ib))); }
+    else if (mm == value::MM_BXOR) { return MetaOutcome::Done(value::Value::Int(.bit_xor(ia, ib))); }
+    else if (mm == value::MM_SHL) { return MetaOutcome::Done(value::Value::Int(value::int_shl(ia, ib))); }
+    else { return MetaOutcome::Done(value::Value::Int(value::int_shr(ia, ib))); };
+};
+
+// Unary minus (-x).
+fun[exp] meta_unm(vm[bor]: heap::Vm, a: value::Value): MetaOutcome / str = {
+    var num_opt: opt[value::Value] = coerce_numeric(vm, [bor]a);
+    when(num_opt) {
+        on(nv) {
+            when([bor]nv) {
+                is(value::Value::Int(i)) { return MetaOutcome::Done(value::Value::Int(.wrapping_sub(0, i))); }
+                is(value::Value::Float(f)) {
+                    var nf: flt = value::flt_neg(f);
+                    if (vm.functional) { nf = value::normalize_nan(nf); };
+                    return MetaOutcome::Done(value::Value::Float(nf));
+                }
+                * {}
+            };
+        }
+        * {}
+    };
+    var mm: value::Value = get_meta_field(vm, [bor]a, value::MM_UNM);
+    if (not value::is_nil([bor]mm)) {
+        return MetaOutcome::Call({ func = mm, args = { a, a } });
+    };
+    report "attempt to negate a " + value::type_name([bor]a) + " value";
+};
+
+// Unary bitwise not (~x).
+fun[exp] meta_bnot(vm[bor]: heap::Vm, a: value::Value): MetaOutcome / str = {
+    var io: opt[int] = coerce_int_strict([bor]a);
+    when(io) {
+        on(i) { return MetaOutcome::Done(value::Value::Int(.bit_not(i))); }
+        * {}
+    };
+    var mm: value::Value = get_meta_field(vm, [bor]a, value::MM_BNOT);
+    if (not value::is_nil([bor]mm)) {
+        return MetaOutcome::Call({ func = mm, args = { a, a } });
+    };
+    when([bor]a) {
+        is(value::Value::Float(_)) { report "number has no integer representation"; }
+        * {}
+    };
+    report "attempt to perform bitwise operation on a " + value::type_name([bor]a) + " value";
+};
+
+// Length (#x).
+fun[exp] meta_len(vm[bor]: heap::Vm, a: value::Value): MetaOutcome / str = {
+    when([bor]a) {
+        is(value::Value::Str(sid)) { return MetaOutcome::Done(value::Value::Int(.len(vm.strings[sid].bytes))); }
+        is(value::Value::Table(tid)) {
+            var mm: value::Value = get_meta_field(vm, [bor]a, value::MM_LEN);
+            if (not value::is_nil([bor]mm)) {
+                return MetaOutcome::Call({ func = mm, args = { a, a } });
+            };
+            return MetaOutcome::Done(value::Value::Int(heap::table_raw_len(vm, tid)));
+        }
+        * {
+            var mm: value::Value = get_meta_field(vm, [bor]a, value::MM_LEN);
+            if (not value::is_nil([bor]mm)) {
+                return MetaOutcome::Call({ func = mm, args = { a, a } });
+            };
+            report "attempt to get length of a " + value::type_name([bor]a) + " value";
+        }
+    };
+};
+
+// Equality (a == b).
+fun[exp] meta_eq(vm[bor]: heap::Vm, a: value::Value, b: value::Value): MetaOutcome = {
+    if (heap::rawequal_val(vm, [bor]a, [bor]b)) {
+        return MetaOutcome::DoneBool(true);
+    };
+    var[mut] can_meta: bol = false;
+    when([bor]a) {
+        is(value::Value::Table(_)) {
+            when([bor]b) { is(value::Value::Table(_)) { can_meta = true; } * {} };
+        }
+        is(value::Value::UserData(_)) {
+            when([bor]b) { is(value::Value::UserData(_)) { can_meta = true; } * {} };
+        }
+        * {}
+    };
+    if (not can_meta) { return MetaOutcome::DoneBool(false); };
+    var m1: value::Value = get_meta_field(vm, [bor]a, value::MM_EQ);
+    if (not value::is_nil([bor]m1)) {
+        return MetaOutcome::Call({ func = m1, args = { a, b } });
+    };
+    var m2: value::Value = get_meta_field(vm, [bor]b, value::MM_EQ);
+    if (not value::is_nil([bor]m2)) {
+        return MetaOutcome::Call({ func = m2, args = { a, b } });
+    };
+    return MetaOutcome::DoneBool(false);
+};
+
+// Less than (a < b).
+fun[exp] meta_lt(vm[bor]: heap::Vm, a: value::Value, b: value::Value): MetaOutcome / str = {
+    when([bor]a) {
+        is(value::Value::Int(ai)) {
+            when([bor]b) {
+                is(value::Value::Int(bi)) { return MetaOutcome::DoneBool(ai < bi); }
+                is(value::Value::Float(bf)) { return MetaOutcome::DoneBool(value::cmp_int_float(ai, bf) == -1); }
+                * {}
+            };
+        }
+        is(value::Value::Float(af)) {
+            when([bor]b) {
+                is(value::Value::Float(bf)) { return MetaOutcome::DoneBool(af < bf); }
+                is(value::Value::Int(bi)) { return MetaOutcome::DoneBool(value::cmp_int_float(bi, af) == 1); }
+                * {}
+            };
+        }
+        is(value::Value::Str(as_id)) {
+            when([bor]b) {
+                is(value::Value::Str(bs_id)) { return MetaOutcome::DoneBool(heap::str_cmp(vm, as_id, bs_id) < 0); }
+                * {}
+            };
+        }
+        * {}
+    };
+    var res: MetaOutcome = try_bin_meta(vm, a, b, value::MM_LT) || report;
+    return res;
+};
+
+// Less or equal (a <= b) — falls back to not (b < a) if __le is absent and __lt exists.
+typ[exp] LeOutcome: ent = {
+    con Done: bol;
+    con CallLe: MetaCallInfo;
+    con CallNotLt: MetaCallInfo;
+};
+
+fun[exp] meta_le(vm[bor]: heap::Vm, a: value::Value, b: value::Value): LeOutcome / str = {
+    when([bor]a) {
+        is(value::Value::Int(ai)) {
+            when([bor]b) {
+                is(value::Value::Int(bi)) { return LeOutcome::Done(ai <= bi); }
+                is(value::Value::Float(bf)) {
+                    var c: int = value::cmp_int_float(ai, bf);
+                    return LeOutcome::Done(c == -1 or c == 0);
+                }
+                * {}
+            };
+        }
+        is(value::Value::Float(af)) {
+            when([bor]b) {
+                is(value::Value::Float(bf)) { return LeOutcome::Done(af <= bf); }
+                is(value::Value::Int(bi)) {
+                    var c: int = value::cmp_int_float(bi, af);
+                    return LeOutcome::Done(c == 1 or c == 0);
+                }
+                * {}
+            };
+        }
+        is(value::Value::Str(as_id)) {
+            when([bor]b) {
+                is(value::Value::Str(bs_id)) { return LeOutcome::Done(heap::str_cmp(vm, as_id, bs_id) <= 0); }
+                * {}
+            };
+        }
+        * {}
+    };
+    var m1: value::Value = get_meta_field(vm, [bor]a, value::MM_LE);
+    if (not value::is_nil([bor]m1)) {
+        return LeOutcome::CallLe({ func = m1, args = { a, b } });
+    };
+    var m2: value::Value = get_meta_field(vm, [bor]b, value::MM_LE);
+    if (not value::is_nil([bor]m2)) {
+        return LeOutcome::CallLe({ func = m2, args = { a, b } });
+    };
+    // Lua 5.4 fallback: a <= b becomes not (b < a).
+    var lt1: value::Value = get_meta_field(vm, [bor]b, value::MM_LT);
+    if (not value::is_nil([bor]lt1)) {
+        return LeOutcome::CallNotLt({ func = lt1, args = { b, a } });
+    };
+    var lt2: value::Value = get_meta_field(vm, [bor]a, value::MM_LT);
+    if (not value::is_nil([bor]lt2)) {
+        return LeOutcome::CallNotLt({ func = lt2, args = { b, a } });
+    };
+    report "attempt to compare " + value::type_name([bor]a) + " with " + value::type_name([bor]b);
+};
+
+// Concatenate two values (fast path for string/number, else __concat).
+pro[exp] meta_concat2(vm[mut, bor]: heap::Vm, a: value::Value, b: value::Value): MetaOutcome / str = {
+    var ba_opt: opt[vec[u8]] = value_to_concat_bytes([bor]vm, [bor]a);
+    var bb_opt: opt[vec[u8]] = value_to_concat_bytes([bor]vm, [bor]b);
+    var[mut] has_both: bol = false;
+    var[mut] ba: vec[u8] = {};
+    var[mut] bb: vec[u8] = {};
+    when(ba_opt) {
+        on(va) {
+            when(bb_opt) {
+                on(vb) { ba = [mov]va; bb = [mov]vb; has_both = true; }
+                * {}
+            };
+        }
+        * {}
+    };
+    if (has_both) {
+        var joined_len: int = .len(ba) + .len(bb);
+        if (joined_len > 67108864 or joined_len > value::MAX_STRING_LEN) {
+            report "concatenation result is too long";
+        };
+        if (vm.memory_limit > 0) {
+            if ((vm.mem_bytes - vm.mem_base_bytes) + joined_len > vm.memory_limit and vm.gc_running) {
+                heap::gc_collect(vm);
+            };
+            if ((vm.mem_bytes - vm.mem_base_bytes) + joined_len > vm.memory_limit) {
+                report "__LUNA_OOM__";
+            };
+        };
+        var joined: vec[u8] = value::bytes_concat([bor]ba, [bor]bb);
+        var sid: int = heap::intern_bytes(vm, [mov]joined);
+        return MetaOutcome::Done(value::Value::Str(sid));
+    };
+    var res: MetaOutcome = try_bin_meta([bor]vm, a, b, value::MM_CONCAT) || report;
+    return res;
+};

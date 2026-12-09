@@ -1,0 +1,1428 @@
+// Register-based Lua 5.4 bytecode compiler (43 opcodes, <const>/<close>, goto, functional checks).
+
+con[exp] MAX_REGS: int = 256;
+
+con[exp] VAR_LOCAL: int = 0;
+con[exp] VAR_UPVAL: int = 1;
+con[exp] VAR_GLOBAL: int = 2;
+
+typ LocalVar: rec = {
+    name: str,
+    reg: int,
+    is_const: bol,
+    is_close: bol,
+    is_captured: bol,
+    is_mutated: bol,
+    start_pc: int,
+    scope_depth: int,
+};
+
+typ UpValInfo: rec = {
+    name: str,
+    is_local: bol,
+    index: int,
+    is_const: bol,
+};
+
+typ ScopeInfo: rec = {
+    start_local: int,
+    base_reg: int,
+    is_loop: bol,
+    has_tbc: bol,
+    break_jumps: vec[int],
+};
+
+typ LabelInfo: rec = {
+    name: str,
+    pc: int,
+    scope_depth: int,
+    num_locals: int,
+    reg_top: int,
+    line: int,
+    at_block_end: bol,
+};
+
+typ GotoInfo: rec = {
+    name: str,
+    pc: int,
+    scope_depth: int,
+    num_locals: int,
+    reg_top: int,
+    line: int,
+    resolved: bol,
+};
+
+typ FnState: rec = {
+    proto_id: int,
+    locals: vec[LocalVar],
+    upvals: vec[UpValInfo],
+    scopes: vec[ScopeInfo],
+    labels: vec[LabelInfo],
+    gotos: vec[GotoInfo],
+    free_reg: int,
+    max_reg: int,
+    is_vararg: bol,
+    has_any_close: bol,
+};
+
+typ ResolvedVar: rec = {
+    kind: int,
+    index: int,
+    env_kind: int,
+    env_index: int,
+    name_const: int,
+};
+
+typ TargetInfo: rec = {
+    kind: int,
+    reg_a: int,
+    reg_b: int,
+    key_is_const: bol,
+    var_info: ResolvedVar,
+};
+
+typ Compiler: rec = {
+    chunk: str,
+    fns: vec[FnState],
+};
+
+fun cur_fn_idx(c[bor]: Compiler): int = {
+    return .len(c.fns) - 1;
+};
+
+fun cur_pc(vm[bor]: heap::Vm, c[bor]: Compiler): int = {
+    var fi: int = .len(c.fns) - 1;
+    var pid: int = c.fns[fi].proto_id;
+    return .len(vm.protos[pid].code);
+};
+
+pro emit_op(vm[mut, bor]: heap::Vm, c[mut, bor]: Compiler, op: value::Op, line: int): int = {
+    var fi: int = .len(c.fns) - 1;
+    var pid: int = c.fns[fi].proto_id;
+    var pc: int = .len(vm.protos[pid].code);
+    vm.protos[pid].code.push(op);
+    vm.protos[pid].lines.push(line);
+    return pc;
+};
+
+pro patch_jump_to(vm[mut, bor]: heap::Vm, c[mut, bor]: Compiler, jump_pc: int, target_pc: int): non = {
+    var fi: int = .len(c.fns) - 1;
+    var pid: int = c.fns[fi].proto_id;
+    vm.protos[pid].code[jump_pc].b = target_pc - (jump_pc + 1);
+    return;
+};
+
+pro patch_jump_here(vm[mut, bor]: heap::Vm, c[mut, bor]: Compiler, jump_pc: int): non = {
+    var target: int = cur_pc([bor]vm, [bor]c);
+    patch_jump_to(vm, c, jump_pc, target);
+    return;
+};
+
+pro alloc_reg(c[mut, bor]: Compiler, line: int): int / value::LuaErr = {
+    var fi: int = .len(c.fns) - 1;
+    var r: int = c.fns[fi].free_reg;
+    if (r >= MAX_REGS) {
+        report value::make_err_syntax(c.chunk, line, "function or expression needs too many registers", false);
+    };
+    c.fns[fi].free_reg = r + 1;
+    if (c.fns[fi].free_reg > c.fns[fi].max_reg) {
+        c.fns[fi].max_reg = c.fns[fi].free_reg;
+    };
+    return r;
+};
+
+pro reserve_regs(c[mut, bor]: Compiler, count: int, line: int): int / value::LuaErr = {
+    var fi: int = .len(c.fns) - 1;
+    var start: int = c.fns[fi].free_reg;
+    if (start + count > MAX_REGS) {
+        report value::make_err_syntax(c.chunk, line, "function or expression needs too many registers", false);
+    };
+    c.fns[fi].free_reg = start + count;
+    if (c.fns[fi].free_reg > c.fns[fi].max_reg) {
+        c.fns[fi].max_reg = c.fns[fi].free_reg;
+    };
+    return start;
+};
+
+pro set_free_reg(c[mut, bor]: Compiler, reg: int): non = {
+    var fi: int = .len(c.fns) - 1;
+    c.fns[fi].free_reg = reg;
+    return;
+};
+
+fun add_const_match(a[bor]: value::Constant, b[bor]: value::Constant): bol = {
+    when(a) {
+        is(value::Constant::Nil) {
+            when(b) { is(value::Constant::Nil) { return true; } * { return false; } };
+        }
+        is(value::Constant::Bool(ab)) {
+            when(b) { is(value::Constant::Bool(bb)) { return ab == bb; } * { return false; } };
+        }
+        is(value::Constant::Int(ai)) {
+            when(b) { is(value::Constant::Int(bi)) { return ai == bi; } * { return false; } };
+        }
+        is(value::Constant::Float(af)) {
+            when(b) {
+                is(value::Constant::Float(bf)) { return .flt_bits(af) == .flt_bits(bf); }
+                * { return false; }
+            };
+        }
+        is(value::Constant::Str(as_id)) {
+            when(b) { is(value::Constant::Str(bs_id)) { return as_id == bs_id; } * { return false; } };
+        }
+    };
+};
+
+pro add_const(vm[mut, bor]: heap::Vm, c[mut, bor]: Compiler, k: value::Constant): int = {
+    var fi: int = .len(c.fns) - 1;
+    var pid: int = c.fns[fi].proto_id;
+    var n: int = .len(vm.protos[pid].constants);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (add_const_match([bor]vm.protos[pid].constants[i], [bor]k)) {
+            return i;
+        };
+        i = i + 1;
+    };
+    vm.protos[pid].constants.push(k);
+    return n;
+};
+
+pro add_str_const(vm[mut, bor]: heap::Vm, c[mut, bor]: Compiler, s: str): int = {
+    var sid: int = heap::intern_str(vm, s);
+    return add_const(vm, c, value::Constant::Str(sid));
+};
+
+pro add_bytes_const(vm[mut, bor]: heap::Vm, c[mut, bor]: Compiler, b: vec[u8]): int = {
+    var sid: int = heap::intern_bytes(vm, [mov]b);
+    return add_const(vm, c, value::Constant::Str(sid));
+};
+
+pro enter_scope(c[mut, bor]: Compiler, is_loop: bol): non = {
+    var fi: int = .len(c.fns) - 1;
+    var start_loc: int = .len(c.fns[fi].locals);
+    var base_r: int = c.fns[fi].free_reg;
+    var sc: ScopeInfo = {
+        start_local = start_loc,
+        base_reg = base_r,
+        is_loop = is_loop,
+        has_tbc = false,
+        break_jumps = {},
+    };
+    c.fns[fi].scopes.push([mov]sc);
+    return;
+};
+
+fun scope_needs_close(c[bor]: Compiler, fi: int, start_local: int): bol = {
+    var n: int = .len(c.fns[fi].locals);
+    var[mut] i: int = start_local;
+    while (i < n) {
+        if (c.fns[fi].locals[i].is_captured or c.fns[fi].locals[i].is_close) {
+            return true;
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+pro leave_scope(vm[mut, bor]: heap::Vm, c[mut, bor]: Compiler, line: int, emit_close: bol): non = {
+    var fi: int = .len(c.fns) - 1;
+    var sc_idx: int = .len(c.fns[fi].scopes) - 1;
+    var start_loc: int = c.fns[fi].scopes[sc_idx].start_local;
+    var base_r: int = c.fns[fi].scopes[sc_idx].base_reg;
+    var need_close: bol = scope_needs_close([bor]c, fi, start_loc);
+
+    if (emit_close and need_close) {
+        emit_op(vm, c, value::make_op(value::OP_JUMP, base_r + 1, 0, 0), line);
+    };
+
+    var end_pc: int = cur_pc([bor]vm, [bor]c);
+    var pid: int = c.fns[fi].proto_id;
+
+    // Record debug local lifetime spans before popping locals.
+    if (vm.debug_locals) {
+        var[mut] li: int = start_loc;
+        while (li < .len(c.fns[fi].locals)) {
+            var lv: LocalVar = c.fns[fi].locals[li];
+            var dl: value::DebugLocal = {
+                name = lv.name,
+                reg = lv.reg,
+                start_pc = lv.start_pc,
+                end_pc = end_pc,
+            };
+            vm.protos[pid].debug_locals.push([mov]dl);
+            li = li + 1;
+        };
+    };
+
+    // Patch break jumps if leaving a loop scope.
+    var bcnt: int = .len(c.fns[fi].scopes[sc_idx].break_jumps);
+    var[mut] bi: int = 0;
+    while (bi < bcnt) {
+        var bpc: int = c.fns[fi].scopes[sc_idx].break_jumps[bi];
+        if (need_close) {
+            var cur_a: int = vm.protos[pid].code[bpc].a;
+            if (cur_a == 0 or base_r + 1 < cur_a) {
+                vm.protos[pid].code[bpc].a = base_r + 1;
+            };
+        };
+        patch_jump_to(vm, c, bpc, end_pc);
+        bi = bi + 1;
+    };
+
+    // Pop labels declared in this scope and promote unresolved gotos to parent scope depth.
+    var cur_depth: int = sc_idx;
+    var[mut] kept_labels: vec[LabelInfo] = {};
+    var[mut] lbi: int = 0;
+    while (lbi < .len(c.fns[fi].labels)) {
+        if (c.fns[fi].labels[lbi].scope_depth < cur_depth) {
+            kept_labels.push(c.fns[fi].labels[lbi]);
+        };
+        lbi = lbi + 1;
+    };
+    c.fns[fi].labels = [mov]kept_labels;
+
+    var[mut] gi: int = 0;
+    while (gi < .len(c.fns[fi].gotos)) {
+        if (not c.fns[fi].gotos[gi].resolved and c.fns[fi].gotos[gi].scope_depth >= cur_depth) {
+            c.fns[fi].gotos[gi].scope_depth = cur_depth - 1;
+            if (need_close) {
+                var gpc: int = c.fns[fi].gotos[gi].pc;
+                var cur_a: int = vm.protos[pid].code[gpc].a;
+                if (cur_a == 0 or base_r + 1 < cur_a) {
+                    vm.protos[pid].code[gpc].a = base_r + 1;
+                };
+            };
+            if (c.fns[fi].gotos[gi].num_locals > start_loc) {
+                c.fns[fi].gotos[gi].num_locals = start_loc;
+            };
+        };
+        gi = gi + 1;
+    };
+
+    c.fns[fi].locals.truncate(start_loc);
+    c.fns[fi].free_reg = base_r;
+    c.fns[fi].scopes.pop();
+    return;
+};
+
+pro declare_local(vm[bor]: heap::Vm, c[mut, bor]: Compiler, name: str, reg: int, attr: int): non = {
+    var fi: int = .len(c.fns) - 1;
+    var sc_depth: int = .len(c.fns[fi].scopes) - 1;
+    var is_c: bol = attr == ATTR_CONST or attr == ATTR_CLOSE;
+    var is_cl: bol = attr == ATTR_CLOSE;
+    var spc: int = cur_pc(vm, [bor]c);
+    var lv_new: LocalVar = {
+        name = name,
+        reg = reg,
+        is_const = is_c,
+        is_close = is_cl,
+        is_captured = false,
+        is_mutated = false,
+        start_pc = spc,
+        scope_depth = sc_depth,
+    };
+    c.fns[fi].locals.push([mov]lv_new);
+    if (is_cl) {
+        c.fns[fi].scopes[sc_depth].has_tbc = true;
+        c.fns[fi].has_any_close = true;
+    };
+    return;
+};
+
+fun find_local_in_fn(c[bor]: Compiler, fi: int, name: str): int = {
+    var[mut] i: int = .len(c.fns[fi].locals) - 1;
+    while (i >= 0) {
+        if (c.fns[fi].locals[i].name == name) {
+            return i;
+        };
+        i = i - 1;
+    };
+    return -1;
+};
+
+fun find_upval_in_fn(c[bor]: Compiler, fi: int, name: str): int = {
+    var n: int = .len(c.fns[fi].upvals);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (c.fns[fi].upvals[i].name == name) {
+            return i;
+        };
+        i = i + 1;
+    };
+    return -1;
+};
+
+pro add_upval_to_fn(vm[mut, bor]: heap::Vm, c[mut, bor]: Compiler, fi: int, name: str, is_local: bol, idx: int, is_const: bol): int = {
+    var existing: int = find_upval_in_fn([bor]c, fi, name);
+    if (existing >= 0) { return existing; };
+    var uv_idx: int = .len(c.fns[fi].upvals);
+    var uvi_new: UpValInfo = {
+        name = name,
+        is_local = is_local,
+        index = idx,
+        is_const = is_const,
+    };
+    c.fns[fi].upvals.push([mov]uvi_new);
+    var pid: int = c.fns[fi].proto_id;
+    var uvd: value::UpValDesc = { name = name, is_local = is_local, index = idx };
+    vm.protos[pid].upvalues.push([mov]uvd);
+    return uv_idx;
+};
+
+// Recursively resolve a local or upvalue across enclosing function states.
+pro resolve_upval_chain(vm[mut, bor]: heap::Vm, c[mut, bor]: Compiler, fi: int, name: str, line: int): int / value::LuaErr = {
+    var existing: int = find_upval_in_fn([bor]c, fi, name);
+    if (existing >= 0) { return existing; };
+    if (fi <= 0) { return -1; };
+    var parent: int = fi - 1;
+    var pli: int = find_local_in_fn([bor]c, parent, name);
+    if (pli >= 0) {
+        if (vm.functional and c.fns[parent].locals[pli].is_mutated) {
+            report value::make_err_syntax(c.chunk, line, "cannot assign to a captured variable in functional mode", false);
+        };
+        c.fns[parent].locals[pli].is_captured = true;
+        var preg: int = c.fns[parent].locals[pli].reg;
+        var pconst: bol = c.fns[parent].locals[pli].is_const;
+        return add_upval_to_fn(vm, c, fi, name, true, preg, pconst);
+    };
+    var puv: int = resolve_upval_chain(vm, c, parent, name, line) || report;
+    if (puv >= 0) {
+        var pconst: bol = c.fns[parent].upvals[puv].is_const;
+        return add_upval_to_fn(vm, c, fi, name, false, puv, pconst);
+    };
+    return -1;
+};
+
+pro resolve_name(vm[mut, bor]: heap::Vm, c[mut, bor]: Compiler, name: str, line: int): ResolvedVar / value::LuaErr = {
+    var fi: int = .len(c.fns) - 1;
+    var li: int = find_local_in_fn([bor]c, fi, name);
+    if (li >= 0) {
+        return { kind = VAR_LOCAL, index = li, env_kind = 0, env_index = 0, name_const = -1 };
+    };
+    var uvi: int = resolve_upval_chain(vm, c, fi, name, line) || report;
+    if (uvi >= 0) {
+        return { kind = VAR_UPVAL, index = uvi, env_kind = 0, env_index = 0, name_const = -1 };
+    };
+    // Global lookup via _ENV[name].
+    var kidx: int = add_str_const(vm, c, name);
+    var env_li: int = find_local_in_fn([bor]c, fi, "_ENV");
+    if (env_li >= 0) {
+        return {
+            kind = VAR_GLOBAL,
+            index = -1,
+            env_kind = VAR_LOCAL,
+            env_index = c.fns[fi].locals[env_li].reg,
+            name_const = kidx,
+        };
+    };
+    var env_uv: int = resolve_upval_chain(vm, c, fi, "_ENV", line) || report;
+    return {
+        kind = VAR_GLOBAL,
+        index = -1,
+        env_kind = VAR_UPVAL,
+        env_index = env_uv,
+        name_const = kidx,
+    };
+};
+
+fun is_multi_expr(ast[bor]: Ast, expr_id: int): bol = {
+    var k: int = ast.exprs[expr_id].kind;
+    return k == EXPR_CALL or k == EXPR_METHOD_CALL or k == EXPR_VARARG;
+};
+
+// Compile an expression into register `dest`, producing `want_results` values (-1 = VAR_MULTI).
+pro compile_expr_into(vm[mut, bor]: heap::Vm, ast[bor]: Ast, c[mut, bor]: Compiler, expr_id: int, dest: int, want_results: int): int / value::LuaErr = {
+    var node_kind: int = ast.exprs[expr_id].kind;
+    var line: int = ast.exprs[expr_id].line;
+    var fi: int = .len(c.fns) - 1;
+
+    if (node_kind == EXPR_NIL) {
+        emit_op(vm, c, value::make_op(value::OP_LOAD_NIL, dest, 1, 0), line);
+    } else if (node_kind == EXPR_BOOL) {
+        var bv: int = 0;
+        if (ast.exprs[expr_id].bol_val) { bv = 1; };
+        emit_op(vm, c, value::make_op(value::OP_LOAD_BOOL, dest, bv, 0), line);
+    } else if (node_kind == EXPR_INT) {
+        var k: int = add_const(vm, c, value::Constant::Int(ast.exprs[expr_id].int_val));
+        emit_op(vm, c, value::make_op(value::OP_LOAD_CONST, dest, k, 0), line);
+    } else if (node_kind == EXPR_FLOAT) {
+        var k: int = add_const(vm, c, value::Constant::Float(ast.exprs[expr_id].flt_val));
+        emit_op(vm, c, value::make_op(value::OP_LOAD_CONST, dest, k, 0), line);
+    } else if (node_kind == EXPR_STRING) {
+        var k: int = add_bytes_const(vm, c, ast.exprs[expr_id].bytes);
+        emit_op(vm, c, value::make_op(value::OP_LOAD_CONST, dest, k, 0), line);
+    } else if (node_kind == EXPR_VARARG) {
+        if (not c.fns[fi].is_vararg) {
+            report value::make_err_syntax(c.chunk, line, "cannot use '...' outside a vararg function", false);
+        };
+        var cnt: int = want_results;
+        emit_op(vm, c, value::make_op(value::OP_VARARGS, dest, cnt, 0), line);
+        return 0;
+    } else if (node_kind == EXPR_PAREN) {
+        var inner: int = ast.exprs[expr_id].left;
+        var _: int = compile_expr_into(vm, ast, c, inner, dest, 1) || report;
+    } else if (node_kind == EXPR_NAME) {
+        var nm: str = ast.exprs[expr_id].text;
+        var rv: ResolvedVar = resolve_name(vm, c, nm, line) || report;
+        if (rv.kind == VAR_LOCAL) {
+            var src_reg: int = c.fns[fi].locals[rv.index].reg;
+            if (src_reg != dest) {
+                emit_op(vm, c, value::make_op(value::OP_MOVE, dest, src_reg, 0), line);
+            };
+        } else if (rv.kind == VAR_UPVAL) {
+            emit_op(vm, c, value::make_op(value::OP_GET_UPVAL, dest, rv.index, 0), line);
+        } else {
+            if (rv.env_kind == VAR_UPVAL) {
+                emit_op(vm, c, value::make_op_rk(value::OP_GET_UPTABLE, dest, rv.env_index, false, rv.name_const, true), line);
+            } else {
+                emit_op(vm, c, value::make_op_rk(value::OP_GET_TABLE, dest, rv.env_index, false, rv.name_const, true), line);
+            };
+        };
+    } else if (node_kind == EXPR_FIELD) {
+        var saved: int = c.fns[fi].free_reg;
+        var tbl_r: int = alloc_reg(c, line) || report;
+        var _t: int = compile_expr_into(vm, ast, c, ast.exprs[expr_id].left, tbl_r, 1) || report;
+        var kidx: int = add_str_const(vm, c, ast.exprs[expr_id].text);
+        emit_op(vm, c, value::make_op_rk(value::OP_GET_TABLE, dest, tbl_r, false, kidx, true), line);
+        set_free_reg(c, saved);
+    } else if (node_kind == EXPR_INDEX) {
+        var saved: int = c.fns[fi].free_reg;
+        var tbl_r: int = alloc_reg(c, line) || report;
+        var _t: int = compile_expr_into(vm, ast, c, ast.exprs[expr_id].left, tbl_r, 1) || report;
+        var key_r: int = alloc_reg(c, line) || report;
+        var _k: int = compile_expr_into(vm, ast, c, ast.exprs[expr_id].right, key_r, 1) || report;
+        emit_op(vm, c, value::make_op_rk(value::OP_GET_TABLE, dest, tbl_r, false, key_r, false), line);
+        set_free_reg(c, saved);
+    } else if (node_kind == EXPR_CALL or node_kind == EXPR_METHOD_CALL) {
+        var saved: int = c.fns[fi].free_reg;
+        var[mut] call_base: int = dest;
+        if (want_results != value::VAR_MULTI and call_base < saved) {
+            call_base = saved;
+        };
+        set_free_reg(c, call_base);
+        var _fn_r: int = alloc_reg(c, line) || report;
+        var[mut] extra_self: int = 0;
+        if (node_kind == EXPR_METHOD_CALL) {
+            var _self_r: int = alloc_reg(c, line) || report;
+            var obj_r: int = alloc_reg(c, line) || report;
+            var _o: int = compile_expr_into(vm, ast, c, ast.exprs[expr_id].left, obj_r, 1) || report;
+            var mk: int = add_str_const(vm, c, ast.exprs[expr_id].text);
+            emit_op(vm, c, value::make_op_rk(value::OP_METHOD, call_base, obj_r, false, mk, true), line);
+            set_free_reg(c, call_base + 2);
+            extra_self = 1;
+        } else {
+            var _f: int = compile_expr_into(vm, ast, c, ast.exprs[expr_id].left, call_base, 1) || report;
+            set_free_reg(c, call_base + 1);
+        };
+        var nargs: int = .len(ast.exprs[expr_id].args);
+        var[mut] var_args: bol = false;
+        var[mut] i: int = 0;
+        while (i < nargs) {
+            var arg_r: int = alloc_reg(c, line) || report;
+            var arg_e: int = ast.exprs[expr_id].args[i];
+            if (i == nargs - 1 and is_multi_expr(ast, arg_e)) {
+                var _a: int = compile_expr_into(vm, ast, c, arg_e, arg_r, value::VAR_MULTI) || report;
+                var_args = true;
+            } else {
+                var _a: int = compile_expr_into(vm, ast, c, arg_e, arg_r, 1) || report;
+            };
+            i = i + 1;
+        };
+        var arg_count: int = nargs + extra_self;
+        if (var_args) { arg_count = value::VAR_MULTI; };
+        var ret_cnt: int = want_results;
+        if (ret_cnt > 0 and call_base + ret_cnt > c.fns[fi].max_reg) {
+            c.fns[fi].max_reg = call_base + ret_cnt;
+        };
+        if (ret_cnt > 0 and dest + ret_cnt > c.fns[fi].max_reg) {
+            c.fns[fi].max_reg = dest + ret_cnt;
+        };
+        emit_op(vm, c, value::make_op(value::OP_CALL, call_base, arg_count, ret_cnt), line);
+        if (call_base != dest) {
+            if (want_results == 1) {
+                emit_op(vm, c, value::make_op(value::OP_MOVE, dest, call_base, 0), line);
+            } else if (want_results > 1) {
+                var[mut] mi: int = 0;
+                while (mi < want_results) {
+                    emit_op(vm, c, value::make_op(value::OP_MOVE, dest + mi, call_base + mi, 0), line);
+                    mi = mi + 1;
+                };
+            };
+        };
+        set_free_reg(c, saved);
+        return 0;
+    } else if (node_kind == EXPR_UNARY) {
+        var saved: int = c.fns[fi].free_reg;
+        var src_r: int = alloc_reg(c, line) || report;
+        var _s: int = compile_expr_into(vm, ast, c, ast.exprs[expr_id].left, src_r, 1) || report;
+        var uop: int = ast.exprs[expr_id].op;
+        if (uop == TOK_MINUS) {
+            emit_op(vm, c, value::make_op(value::OP_MINUS, dest, src_r, 0), line);
+        } else if (uop == TOK_NOT) {
+            emit_op(vm, c, value::make_op(value::OP_NOT, dest, src_r, 0), line);
+        } else if (uop == TOK_HASH) {
+            emit_op(vm, c, value::make_op(value::OP_LEN, dest, src_r, 0), line);
+        } else if (uop == TOK_TILDE) {
+            emit_op(vm, c, value::make_op(value::OP_BNOT, dest, src_r, 0), line);
+        };
+        set_free_reg(c, saved);
+    } else if (node_kind == EXPR_BINARY) {
+        var bop: int = ast.exprs[expr_id].op;
+        var saved: int = c.fns[fi].free_reg;
+        if (bop == TOK_AND) {
+            var _l: int = compile_expr_into(vm, ast, c, ast.exprs[expr_id].left, dest, 1) || report;
+            // If dest is falsy, keep dest and jump over RHS.
+            emit_op(vm, c, value::make_op(value::OP_TEST, dest, 1, 0), line);
+            var jpc: int = emit_op(vm, c, value::make_op(value::OP_JUMP, 0, 0, 0), line);
+            var _r: int = compile_expr_into(vm, ast, c, ast.exprs[expr_id].right, dest, 1) || report;
+            patch_jump_here(vm, c, jpc);
+        } else if (bop == TOK_OR) {
+            var _l: int = compile_expr_into(vm, ast, c, ast.exprs[expr_id].left, dest, 1) || report;
+            // If dest is truthy, keep dest and jump over RHS.
+            emit_op(vm, c, value::make_op(value::OP_TEST, dest, 0, 0), line);
+            var jpc: int = emit_op(vm, c, value::make_op(value::OP_JUMP, 0, 0, 0), line);
+            var _r: int = compile_expr_into(vm, ast, c, ast.exprs[expr_id].right, dest, 1) || report;
+            patch_jump_here(vm, c, jpc);
+        } else if (bop == TOK_CONCAT) {
+            // Flatten right-associative concat chains into a single OP_CONCAT.
+            var[mut] parts: vec[int] = {};
+            var[mut] cur_e: int = expr_id;
+            while (ast.exprs[cur_e].kind == EXPR_BINARY and ast.exprs[cur_e].op == TOK_CONCAT) {
+                parts.push(ast.exprs[cur_e].left);
+                cur_e = ast.exprs[cur_e].right;
+            };
+            parts.push(cur_e);
+            var pcnt: int = .len(parts);
+            var base_r: int = reserve_regs(c, pcnt, line) || report;
+            var[mut] pi: int = 0;
+            while (pi < pcnt) {
+                var _p: int = compile_expr_into(vm, ast, c, parts[pi], base_r + pi, 1) || report;
+                pi = pi + 1;
+            };
+            emit_op(vm, c, value::make_op(value::OP_CONCAT, dest, base_r, pcnt), line);
+            set_free_reg(c, saved);
+        } else {
+            // Unwind left-associative binary chain iteratively to stay O(1) in native stack depth and registers.
+            var[mut] chain: vec[int] = {};
+            var[mut] cur_e: int = expr_id;
+            while (ast.exprs[cur_e].kind == EXPR_BINARY
+                and ast.exprs[cur_e].op != TOK_AND
+                and ast.exprs[cur_e].op != TOK_OR
+                and ast.exprs[cur_e].op != TOK_CONCAT) {
+                chain.push(cur_e);
+                cur_e = ast.exprs[cur_e].left;
+            };
+            var[mut] locals_top: int = 0;
+            var nloc: int = .len(c.fns[fi].locals);
+            if (nloc > 0) {
+                locals_top = c.fns[fi].locals[nloc - 1].reg + 1;
+            };
+            var[mut] lr: int = dest;
+            if (dest < locals_top) {
+                lr = alloc_reg(c, line) || report;
+            } else if (c.fns[fi].free_reg <= dest) {
+                set_free_reg(c, dest + 1);
+            };
+            var _l: int = compile_expr_into(vm, ast, c, cur_e, lr, 1) || report;
+            var rr: int = alloc_reg(c, line) || report;
+            var[mut] ci: int = .len(chain) - 1;
+            while (ci >= 0) {
+                var nid: int = chain[ci];
+                var nop: int = ast.exprs[nid].op;
+                var nline: int = ast.exprs[nid].line;
+                var _r: int = compile_expr_into(vm, ast, c, ast.exprs[nid].right, rr, 1) || report;
+                var[mut] out_r: int = lr;
+                if (ci == 0) { out_r = dest; };
+                if (nop == TOK_PLUS) { emit_op(vm, c, value::make_op_rk(value::OP_ADD, out_r, lr, false, rr, false), nline); }
+                else if (nop == TOK_MINUS) { emit_op(vm, c, value::make_op_rk(value::OP_SUB, out_r, lr, false, rr, false), nline); }
+                else if (nop == TOK_STAR) { emit_op(vm, c, value::make_op_rk(value::OP_MUL, out_r, lr, false, rr, false), nline); }
+                else if (nop == TOK_SLASH) { emit_op(vm, c, value::make_op_rk(value::OP_DIV, out_r, lr, false, rr, false), nline); }
+                else if (nop == TOK_IDIV) { emit_op(vm, c, value::make_op_rk(value::OP_IDIV, out_r, lr, false, rr, false), nline); }
+                else if (nop == TOK_PERCENT) { emit_op(vm, c, value::make_op_rk(value::OP_MOD, out_r, lr, false, rr, false), nline); }
+                else if (nop == TOK_CARET) { emit_op(vm, c, value::make_op_rk(value::OP_POW, out_r, lr, false, rr, false), nline); }
+                else if (nop == TOK_AMP) { emit_op(vm, c, value::make_op_rk(value::OP_BAND, out_r, lr, false, rr, false), nline); }
+                else if (nop == TOK_PIPE) { emit_op(vm, c, value::make_op_rk(value::OP_BOR, out_r, lr, false, rr, false), nline); }
+                else if (nop == TOK_TILDE) { emit_op(vm, c, value::make_op_rk(value::OP_BXOR, out_r, lr, false, rr, false), nline); }
+                else if (nop == TOK_SHL) { emit_op(vm, c, value::make_op_rk(value::OP_SHL, out_r, lr, false, rr, false), nline); }
+                else if (nop == TOK_SHR) { emit_op(vm, c, value::make_op_rk(value::OP_SHR, out_r, lr, false, rr, false), nline); }
+                else if (nop == TOK_EQ or nop == TOK_NEQ or nop == TOK_LT or nop == TOK_LE or nop == TOK_GT or nop == TOK_GE) {
+                    var[mut] cmp_op: int = value::OP_EQ;
+                    var[mut] skip_if: int = 1;
+                    var[mut] a_r: int = lr;
+                    var[mut] b_r: int = rr;
+                    if (nop == TOK_NEQ) { cmp_op = value::OP_EQ; skip_if = 0; }
+                    else if (nop == TOK_LT) { cmp_op = value::OP_LESS; skip_if = 1; }
+                    else if (nop == TOK_LE) { cmp_op = value::OP_LESS_EQ; skip_if = 1; }
+                    else if (nop == TOK_GT) { cmp_op = value::OP_LESS; skip_if = 1; a_r = rr; b_r = lr; }
+                    else if (nop == TOK_GE) { cmp_op = value::OP_LESS_EQ; skip_if = 1; a_r = rr; b_r = lr; };
+                    emit_op(vm, c, value::make_op_rk(cmp_op, skip_if, a_r, false, b_r, false), nline);
+                    emit_op(vm, c, value::make_op(value::OP_LOAD_BOOL, out_r, 0, 1), nline);
+                    emit_op(vm, c, value::make_op(value::OP_LOAD_BOOL, out_r, 1, 0), nline);
+                };
+                ci = ci - 1;
+            };
+            set_free_reg(c, saved);
+        };
+    } else if (node_kind == EXPR_TABLE) {
+        var saved: int = c.fns[fi].free_reg;
+        var fcnt: int = .len(ast.exprs[expr_id].fields);
+        var[mut] arr_cnt: int = 0;
+        var[mut] map_cnt: int = 0;
+        var[mut] fi_i: int = 0;
+        while (fi_i < fcnt) {
+            if (ast.exprs[expr_id].fields[fi_i].kind == TFIELD_LIST) { arr_cnt = arr_cnt + 1; }
+            else { map_cnt = map_cnt + 1; };
+            fi_i = fi_i + 1;
+        };
+        var base_r: int = reserve_regs(c, 2, line) || report;
+        emit_op(vm, c, value::make_op(value::OP_NEW_TABLE, base_r, arr_cnt, map_cnt), line);
+        var zero_k: int = add_const(vm, c, value::Constant::Int(0));
+        emit_op(vm, c, value::make_op(value::OP_LOAD_CONST, base_r + 1, zero_k, 0), line);
+
+        var[mut] batch: int = 0;
+        fi_i = 0;
+        while (fi_i < fcnt) {
+            var fk: int = ast.exprs[expr_id].fields[fi_i].kind;
+            var ve: int = ast.exprs[expr_id].fields[fi_i].val_expr;
+            if (fk == TFIELD_LIST) {
+                var elem_r: int = alloc_reg(c, line) || report;
+                if (fi_i == fcnt - 1 and is_multi_expr(ast, ve)) {
+                    var _v: int = compile_expr_into(vm, ast, c, ve, elem_r, value::VAR_MULTI) || report;
+                    emit_op(vm, c, value::make_op(value::OP_SET_LIST, base_r, value::VAR_MULTI, 0), line);
+                    set_free_reg(c, base_r + 2);
+                    batch = 0;
+                } else {
+                    var _v: int = compile_expr_into(vm, ast, c, ve, elem_r, 1) || report;
+                    batch = batch + 1;
+                    if (batch >= 50) {
+                        emit_op(vm, c, value::make_op(value::OP_SET_LIST, base_r, batch, 0), line);
+                        set_free_reg(c, base_r + 2);
+                        batch = 0;
+                    };
+                };
+            } else {
+                // Flush pending list items so temps don't collide.
+                if (batch > 0) {
+                    emit_op(vm, c, value::make_op(value::OP_SET_LIST, base_r, batch, 0), line);
+                    set_free_reg(c, base_r + 2);
+                    batch = 0;
+                };
+                if (fk == TFIELD_NAME) {
+                    var kk: int = add_str_const(vm, c, ast.exprs[expr_id].fields[fi_i].name);
+                    var vr: int = alloc_reg(c, line) || report;
+                    var _v: int = compile_expr_into(vm, ast, c, ve, vr, 1) || report;
+                    emit_op(vm, c, value::make_op_rk(value::OP_SET_TABLE, base_r, kk, true, vr, false), line);
+                    set_free_reg(c, base_r + 2);
+                } else {
+                    var kr: int = alloc_reg(c, line) || report;
+                    var _k: int = compile_expr_into(vm, ast, c, ast.exprs[expr_id].fields[fi_i].key_expr, kr, 1) || report;
+                    var vr: int = alloc_reg(c, line) || report;
+                    var _v: int = compile_expr_into(vm, ast, c, ve, vr, 1) || report;
+                    emit_op(vm, c, value::make_op_rk(value::OP_SET_TABLE, base_r, kr, false, vr, false), line);
+                    set_free_reg(c, base_r + 2);
+                };
+            };
+            fi_i = fi_i + 1;
+        };
+        if (batch > 0) {
+            emit_op(vm, c, value::make_op(value::OP_SET_LIST, base_r, batch, 0), line);
+        };
+        if (base_r != dest) {
+            emit_op(vm, c, value::make_op(value::OP_MOVE, dest, base_r, 0), line);
+        };
+        set_free_reg(c, saved);
+    } else if (node_kind == EXPR_FUNC) {
+        var fidx: int = ast.exprs[expr_id].func_idx;
+        var child_proto_idx: int = compile_func_def(vm, ast, c, fidx) || report;
+        emit_op(vm, c, value::make_op(value::OP_CLOSURE, dest, child_proto_idx, 0), line);
+    };
+
+    // Pad extra requested results with nil when expression produces 1 result.
+    if (want_results > 1) {
+        emit_op(vm, c, value::make_op(value::OP_LOAD_NIL, dest + 1, want_results - 1, 0), line);
+    };
+    return 0;
+};
+
+// Compile a statement's exprs list into contiguous registers starting at `dest`, producing `want_count` values.
+pro compile_stmt_explist_into(vm[mut, bor]: heap::Vm, ast[bor]: Ast, c[mut, bor]: Compiler, stmt_id: int, dest: int, want_count: int, line: int): int / value::LuaErr = {
+    var n: int = .len(ast.stmts[stmt_id].exprs);
+    if (n == 0) {
+        if (want_count > 0) {
+            emit_op(vm, c, value::make_op(value::OP_LOAD_NIL, dest, want_count, 0), line);
+        };
+        return 0;
+    };
+    var[mut] i: int = 0;
+    while (i < n) {
+        var e: int = ast.stmts[stmt_id].exprs[i];
+        if (i < n - 1) {
+            if (want_count < 0 or i < want_count) {
+                var _r: int = compile_expr_into(vm, ast, c, e, dest + i, 1) || report;
+            } else {
+                var fi: int = .len(c.fns) - 1;
+                var saved: int = c.fns[fi].free_reg;
+                var tmp: int = alloc_reg(c, line) || report;
+                var _r: int = compile_expr_into(vm, ast, c, e, tmp, 1) || report;
+                set_free_reg(c, saved);
+            };
+        } else {
+            if (want_count < 0) {
+                var req: int = 1;
+                if (is_multi_expr(ast, e)) { req = value::VAR_MULTI; };
+                var _r: int = compile_expr_into(vm, ast, c, e, dest + i, req) || report;
+            } else if (i < want_count) {
+                var rem: int = want_count - i;
+                var _r: int = compile_expr_into(vm, ast, c, e, dest + i, rem) || report;
+            } else {
+                var fi: int = .len(c.fns) - 1;
+                var saved: int = c.fns[fi].free_reg;
+                var tmp: int = alloc_reg(c, line) || report;
+                var _r: int = compile_expr_into(vm, ast, c, e, tmp, 1) || report;
+                set_free_reg(c, saved);
+            };
+        };
+        i = i + 1;
+    };
+    return 0;
+};
+
+// Check and record mutation of a local or upvalue (enforcing <const> and functional final captures).
+pro check_var_assign(vm[bor]: heap::Vm, c[mut, bor]: Compiler, rv[bor]: ResolvedVar, name: str, line: int): int / value::LuaErr = {
+    var fi: int = .len(c.fns) - 1;
+    if (rv.kind == VAR_LOCAL) {
+        if (c.fns[fi].locals[rv.index].is_const) {
+            report value::make_err_syntax(c.chunk, line, "attempt to assign to const variable '" + name + "'", false);
+        };
+        if (vm.functional and c.fns[fi].locals[rv.index].is_captured) {
+            report value::make_err_syntax(c.chunk, line, "cannot assign to a captured variable in functional mode", false);
+        };
+        c.fns[fi].locals[rv.index].is_mutated = true;
+    } else if (rv.kind == VAR_UPVAL) {
+        if (c.fns[fi].upvals[rv.index].is_const) {
+            report value::make_err_syntax(c.chunk, line, "attempt to assign to const variable '" + name + "'", false);
+        };
+        if (vm.functional) {
+            report value::make_err_syntax(c.chunk, line, "cannot assign to a captured variable in functional mode", false);
+        };
+    };
+    return 0;
+};
+
+pro emit_store_var(vm[mut, bor]: heap::Vm, c[mut, bor]: Compiler, rv[bor]: ResolvedVar, src_reg: int, line: int): non = {
+    var fi: int = .len(c.fns) - 1;
+    if (rv.kind == VAR_LOCAL) {
+        var dst_reg: int = c.fns[fi].locals[rv.index].reg;
+        if (dst_reg != src_reg) {
+            emit_op(vm, c, value::make_op(value::OP_MOVE, dst_reg, src_reg, 0), line);
+        };
+    } else if (rv.kind == VAR_UPVAL) {
+        emit_op(vm, c, value::make_op(value::OP_SET_UPVAL, rv.index, src_reg, 0), line);
+    } else {
+        if (rv.env_kind == VAR_UPVAL) {
+            emit_op(vm, c, value::make_op_rk(value::OP_SET_UPTABLE, rv.env_index, rv.name_const, true, src_reg, false), line);
+        } else {
+            emit_op(vm, c, value::make_op_rk(value::OP_SET_TABLE, rv.env_index, rv.name_const, true, src_reg, false), line);
+        };
+    };
+    return;
+};
+
+// Resolve any pending gotos matching a newly declared label.
+pro resolve_gotos_for_label(vm[mut, bor]: heap::Vm, c[mut, bor]: Compiler, lbl[bor]: LabelInfo): int / value::LuaErr = {
+    var fi: int = .len(c.fns) - 1;
+    var gn: int = .len(c.fns[fi].gotos);
+    var[mut] i: int = 0;
+    while (i < gn) {
+        if (not c.fns[fi].gotos[i].resolved and c.fns[fi].gotos[i].name == lbl.name) {
+            if (c.fns[fi].gotos[i].scope_depth >= lbl.scope_depth) {
+                if (lbl.num_locals > c.fns[fi].gotos[i].num_locals and not lbl.at_block_end) {
+                    var loc_name: str = c.fns[fi].locals[c.fns[fi].gotos[i].num_locals].name;
+                    report value::make_err_syntax(c.chunk, c.fns[fi].gotos[i].line,
+                        "<goto " + lbl.name + "> jumps into the scope of local '" + loc_name + "'", false);
+                };
+                var gpc: int = c.fns[fi].gotos[i].pc;
+                var close_base: int = lbl.reg_top;
+                if (c.fns[fi].gotos[i].reg_top > close_base) {
+                    var pid: int = c.fns[fi].proto_id;
+                    vm.protos[pid].code[gpc].a = close_base + 1;
+                };
+                patch_jump_to(vm, c, gpc, lbl.pc);
+                c.fns[fi].gotos[i].resolved = true;
+            };
+        };
+        i = i + 1;
+    };
+    return 0;
+};
+
+pro compile_stmt(vm[mut, bor]: heap::Vm, ast[bor]: Ast, c[mut, bor]: Compiler, stmt_id: int, is_last_in_block: bol): int / value::LuaErr = {
+    var sk: int = ast.stmts[stmt_id].kind;
+    var line: int = ast.stmts[stmt_id].line;
+    var fi: int = .len(c.fns) - 1;
+
+    if (sk == STMT_LOCAL) {
+        var nnames: int = .len(ast.stmts[stmt_id].names);
+        var base_r: int = reserve_regs(c, nnames, line) || report;
+        var _e: int = compile_stmt_explist_into(vm, ast, c, stmt_id, base_r, nnames, line) || report;
+        var[mut] i: int = 0;
+        while (i < nnames) {
+            var attr: int = ast.stmts[stmt_id].attrs[i];
+            declare_local([bor]vm, c, ast.stmts[stmt_id].names[i], base_r + i, attr);
+            if (attr == ATTR_CLOSE) {
+                emit_op(vm, c, value::make_op(value::OP_MARK_TBC, base_r + i, 0, 0), line);
+            };
+            i = i + 1;
+        };
+    } else if (sk == STMT_LOCAL_FUNC) {
+        var fn_reg: int = alloc_reg(c, line) || report;
+        declare_local([bor]vm, c, ast.stmts[stmt_id].text, fn_reg, ATTR_NONE);
+        var cp: int = compile_func_def(vm, ast, c, ast.stmts[stmt_id].func_idx) || report;
+        emit_op(vm, c, value::make_op(value::OP_CLOSURE, fn_reg, cp, 0), line);
+    } else if (sk == STMT_FUNC_DECL) {
+        var saved: int = c.fns[fi].free_reg;
+        var nsegs: int = .len(ast.stmts[stmt_id].names);
+        var cp: int = compile_func_def(vm, ast, c, ast.stmts[stmt_id].func_idx) || report;
+        var base_rv: ResolvedVar = resolve_name(vm, c, ast.stmts[stmt_id].names[0], line) || report;
+        if (nsegs == 1) {
+            var _chk: int = check_var_assign([bor]vm, c, [bor]base_rv, ast.stmts[stmt_id].names[0], line) || report;
+            var fn_r: int = alloc_reg(c, line) || report;
+            emit_op(vm, c, value::make_op(value::OP_CLOSURE, fn_r, cp, 0), line);
+            emit_store_var(vm, c, [bor]base_rv, fn_r, line);
+        } else {
+            var tbl_r: int = alloc_reg(c, line) || report;
+            if (base_rv.kind == VAR_LOCAL) {
+                var lreg: int = c.fns[fi].locals[base_rv.index].reg;
+                emit_op(vm, c, value::make_op(value::OP_MOVE, tbl_r, lreg, 0), line);
+            } else if (base_rv.kind == VAR_UPVAL) {
+                emit_op(vm, c, value::make_op(value::OP_GET_UPVAL, tbl_r, base_rv.index, 0), line);
+            } else {
+                if (base_rv.env_kind == VAR_UPVAL) {
+                    emit_op(vm, c, value::make_op_rk(value::OP_GET_UPTABLE, tbl_r, base_rv.env_index, false, base_rv.name_const, true), line);
+                } else {
+                    emit_op(vm, c, value::make_op_rk(value::OP_GET_TABLE, tbl_r, base_rv.env_index, false, base_rv.name_const, true), line);
+                };
+            };
+            var[mut] si: int = 1;
+            while (si < nsegs - 1) {
+                var kk: int = add_str_const(vm, c, ast.stmts[stmt_id].names[si]);
+                emit_op(vm, c, value::make_op_rk(value::OP_GET_TABLE, tbl_r, tbl_r, false, kk, true), line);
+                si = si + 1;
+            };
+            var last_k: int = add_str_const(vm, c, ast.stmts[stmt_id].names[nsegs - 1]);
+            var fn_r: int = alloc_reg(c, line) || report;
+            emit_op(vm, c, value::make_op(value::OP_CLOSURE, fn_r, cp, 0), line);
+            emit_op(vm, c, value::make_op_rk(value::OP_SET_TABLE, tbl_r, last_k, true, fn_r, false), line);
+        };
+        set_free_reg(c, saved);
+    } else if (sk == STMT_ASSIGN) {
+        var saved: int = c.fns[fi].free_reg;
+        var nt: int = .len(ast.stmts[stmt_id].targets);
+        var[mut] tinfos: vec[TargetInfo] = {};
+        var[mut] ti: int = 0;
+        while (ti < nt) {
+            var te: int = ast.stmts[stmt_id].targets[ti];
+            var tk: int = ast.exprs[te].kind;
+            if (tk == EXPR_NAME) {
+                var nm: str = ast.exprs[te].text;
+                var rv: ResolvedVar = resolve_name(vm, c, nm, line) || report;
+                var _chk: int = check_var_assign([bor]vm, c, [bor]rv, nm, line) || report;
+                var tinfo0: TargetInfo = { kind = 0, reg_a = 0, reg_b = 0, key_is_const = false, var_info = rv };
+                tinfos.push([mov]tinfo0);
+            } else if (tk == EXPR_FIELD) {
+                var tr: int = alloc_reg(c, line) || report;
+                var _o: int = compile_expr_into(vm, ast, c, ast.exprs[te].left, tr, 1) || report;
+                var kk: int = add_str_const(vm, c, ast.exprs[te].text);
+                var dummy_rv: ResolvedVar = { kind = 0, index = 0, env_kind = 0, env_index = 0, name_const = -1 };
+                var tinfo: TargetInfo = {
+                    kind = 1,
+                    reg_a = tr,
+                    reg_b = kk,
+                    key_is_const = true,
+                    var_info = dummy_rv,
+                };
+                tinfos.push(tinfo);
+            } else {
+                var tr: int = alloc_reg(c, line) || report;
+                var _o: int = compile_expr_into(vm, ast, c, ast.exprs[te].left, tr, 1) || report;
+                var kr: int = alloc_reg(c, line) || report;
+                var _k: int = compile_expr_into(vm, ast, c, ast.exprs[te].right, kr, 1) || report;
+                var dummy_rv2: ResolvedVar = { kind = 0, index = 0, env_kind = 0, env_index = 0, name_const = -1 };
+                var tinfo2: TargetInfo = {
+                    kind = 1,
+                    reg_a = tr,
+                    reg_b = kr,
+                    key_is_const = false,
+                    var_info = dummy_rv2,
+                };
+                tinfos.push(tinfo2);
+            };
+            ti = ti + 1;
+        };
+        var val_base: int = reserve_regs(c, nt, line) || report;
+        var _rhs: int = compile_stmt_explist_into(vm, ast, c, stmt_id, val_base, nt, line) || report;
+        // Store right-to-left matching Lua 5.4 assignment semantics.
+        var[mut] si: int = nt - 1;
+        while (si >= 0) {
+            if (tinfos[si].kind == 0) {
+                emit_store_var(vm, c, [bor]tinfos[si].var_info, val_base + si, line);
+            } else {
+                emit_op(vm, c, value::make_op_rk(value::OP_SET_TABLE, tinfos[si].reg_a, tinfos[si].reg_b, tinfos[si].key_is_const, val_base + si, false), line);
+            };
+            si = si - 1;
+        };
+        set_free_reg(c, saved);
+    } else if (sk == STMT_CALL) {
+        var saved: int = c.fns[fi].free_reg;
+        var ok_call: int = compile_expr_into(vm, ast, c, ast.stmts[stmt_id].cond_expr, saved, 0) || report;
+        set_free_reg(c, saved);
+    } else if (sk == STMT_DO) {
+        enter_scope(c, false);
+        var _b: int = compile_block(vm, ast, c, ast.stmts[stmt_id].block_a) || report;
+        leave_scope(vm, c, ast.blocks[ast.stmts[stmt_id].block_a].end_line, true);
+    } else if (sk == STMT_WHILE) {
+        var loop_start: int = cur_pc([bor]vm, [bor]c);
+        var saved: int = c.fns[fi].free_reg;
+        var cond_r: int = alloc_reg(c, line) || report;
+        var _ce: int = compile_expr_into(vm, ast, c, ast.stmts[stmt_id].cond_expr, cond_r, 1) || report;
+        emit_op(vm, c, value::make_op(value::OP_TEST, cond_r, 1, 0), line);
+        var exit_jump: int = emit_op(vm, c, value::make_op(value::OP_JUMP, 0, 0, 0), line);
+        set_free_reg(c, saved);
+        enter_scope(c, true);
+        var _b: int = compile_block(vm, ast, c, ast.stmts[stmt_id].block_a) || report;
+        var end_line: int = ast.blocks[ast.stmts[stmt_id].block_a].end_line;
+        var sc_idx: int = .len(c.fns[fi].scopes) - 1;
+        var base_r: int = c.fns[fi].scopes[sc_idx].base_reg;
+        var close_a: int = 0;
+        var start_loc: int = c.fns[fi].scopes[sc_idx].start_local;
+        if (scope_needs_close([bor]c, fi, start_loc)) {
+            close_a = base_r + 1;
+        };
+        var back_pc: int = emit_op(vm, c, value::make_op(value::OP_JUMP, close_a, 0, 0), end_line);
+        patch_jump_to(vm, c, back_pc, loop_start);
+        leave_scope(vm, c, end_line, false);
+        patch_jump_here(vm, c, exit_jump);
+    } else if (sk == STMT_REPEAT) {
+        var loop_start: int = cur_pc([bor]vm, [bor]c);
+        enter_scope(c, true);
+        var _b: int = compile_block(vm, ast, c, ast.stmts[stmt_id].block_a) || report;
+        var cond_line: int = ast.exprs[ast.stmts[stmt_id].cond_expr].line;
+        var saved: int = c.fns[fi].free_reg;
+        var cond_r: int = alloc_reg(c, cond_line) || report;
+        var _ce: int = compile_expr_into(vm, ast, c, ast.stmts[stmt_id].cond_expr, cond_r, 1) || report;
+        emit_op(vm, c, value::make_op(value::OP_TEST, cond_r, 1, 0), cond_line);
+        var sc_idx: int = .len(c.fns[fi].scopes) - 1;
+        var base_r: int = c.fns[fi].scopes[sc_idx].base_reg;
+        var r_start_loc: int = c.fns[fi].scopes[sc_idx].start_local;
+        var need_cl: bol = scope_needs_close([bor]c, fi, r_start_loc);
+        var close_a: int = 0;
+        if (need_cl) { close_a = base_r + 1; };
+        var back_pc: int = emit_op(vm, c, value::make_op(value::OP_JUMP, close_a, 0, 0), cond_line);
+        patch_jump_to(vm, c, back_pc, loop_start);
+        set_free_reg(c, saved);
+        leave_scope(vm, c, cond_line, true);
+    } else if (sk == STMT_IF) {
+        var nbr: int = .len(ast.stmts[stmt_id].branches);
+        var[mut] end_jumps: vec[int] = {};
+        var[mut] bi: int = 0;
+        while (bi < nbr) {
+            var bline: int = ast.stmts[stmt_id].branches[bi].line;
+            var saved: int = c.fns[fi].free_reg;
+            var cond_r: int = alloc_reg(c, bline) || report;
+            var _ce: int = compile_expr_into(vm, ast, c, ast.stmts[stmt_id].branches[bi].cond_expr, cond_r, 1) || report;
+            emit_op(vm, c, value::make_op(value::OP_TEST, cond_r, 1, 0), bline);
+            var false_jump: int = emit_op(vm, c, value::make_op(value::OP_JUMP, 0, 0, 0), bline);
+            set_free_reg(c, saved);
+            enter_scope(c, false);
+            var blk_id: int = ast.stmts[stmt_id].branches[bi].block_id;
+            var _bb: int = compile_block(vm, ast, c, blk_id) || report;
+            leave_scope(vm, c, ast.blocks[blk_id].end_line, true);
+            if (bi < nbr - 1 or ast.stmts[stmt_id].block_b >= 0) {
+                var ej: int = emit_op(vm, c, value::make_op(value::OP_JUMP, 0, 0, 0), ast.blocks[blk_id].end_line);
+                end_jumps.push(ej);
+            };
+            patch_jump_here(vm, c, false_jump);
+            bi = bi + 1;
+        };
+        if (ast.stmts[stmt_id].block_b >= 0) {
+            enter_scope(c, false);
+            var eblk: int = ast.stmts[stmt_id].block_b;
+            var _eb: int = compile_block(vm, ast, c, eblk) || report;
+            leave_scope(vm, c, ast.blocks[eblk].end_line, true);
+        };
+        var[mut] ei: int = 0;
+        while (ei < .len(end_jumps)) {
+            patch_jump_here(vm, c, end_jumps[ei]);
+            ei = ei + 1;
+        };
+    } else if (sk == STMT_NUM_FOR) {
+        enter_scope(c, true);
+        var base_r: int = reserve_regs(c, 4, line) || report;
+        var _i0: int = compile_expr_into(vm, ast, c, ast.stmts[stmt_id].exprs[0], base_r, 1) || report;
+        var _i1: int = compile_expr_into(vm, ast, c, ast.stmts[stmt_id].exprs[1], base_r + 1, 1) || report;
+        if (.len(ast.stmts[stmt_id].exprs) >= 3) {
+            var _i2: int = compile_expr_into(vm, ast, c, ast.stmts[stmt_id].exprs[2], base_r + 2, 1) || report;
+        } else {
+            var one_k: int = add_const(vm, c, value::Constant::Int(1));
+            emit_op(vm, c, value::make_op(value::OP_LOAD_CONST, base_r + 2, one_k, 0), line);
+        };
+        declare_local([bor]vm, c, "(for state)", base_r, ATTR_CONST);
+        declare_local([bor]vm, c, "(for state)", base_r + 1, ATTR_CONST);
+        declare_local([bor]vm, c, "(for state)", base_r + 2, ATTR_CONST);
+        var prep_pc: int = emit_op(vm, c, value::make_op(value::OP_NUM_FOR_PREP, base_r, 0, 0), line);
+        var body_start: int = cur_pc([bor]vm, [bor]c);
+        enter_scope(c, false);
+        c.fns[fi].scopes[.len(c.fns[fi].scopes) - 1].base_reg = base_r + 3;
+        declare_local([bor]vm, c, ast.stmts[stmt_id].text, base_r + 3, ATTR_NONE);
+        var _b: int = compile_block(vm, ast, c, ast.stmts[stmt_id].block_a) || report;
+        var end_line: int = ast.blocks[ast.stmts[stmt_id].block_a].end_line;
+        leave_scope(vm, c, end_line, true);
+        patch_jump_here(vm, c, prep_pc);
+        var loop_pc: int = emit_op(vm, c, value::make_op(value::OP_NUM_FOR_LOOP, base_r, 0, 0), end_line);
+        patch_jump_to(vm, c, loop_pc, body_start);
+        leave_scope(vm, c, end_line, true);
+    } else if (sk == STMT_GEN_FOR) {
+        enter_scope(c, true);
+        var nvars: int = .len(ast.stmts[stmt_id].names);
+        var base_r: int = reserve_regs(c, 4 + nvars, line) || report;
+        var _ex: int = compile_stmt_explist_into(vm, ast, c, stmt_id, base_r, 4, line) || report;
+        declare_local([bor]vm, c, "(for state)", base_r, ATTR_CONST);
+        declare_local([bor]vm, c, "(for state)", base_r + 1, ATTR_CONST);
+        declare_local([bor]vm, c, "(for state)", base_r + 2, ATTR_NONE);
+        declare_local([bor]vm, c, "(for state)", base_r + 3, ATTR_CLOSE);
+        emit_op(vm, c, value::make_op(value::OP_MARK_TBC, base_r + 3, 0, 0), line);
+        var prep_jump: int = emit_op(vm, c, value::make_op(value::OP_JUMP, 0, 0, 0), line);
+        var body_start: int = cur_pc([bor]vm, [bor]c);
+        enter_scope(c, false);
+        c.fns[fi].scopes[.len(c.fns[fi].scopes) - 1].base_reg = base_r + 4;
+        var[mut] vi: int = 0;
+        while (vi < nvars) {
+            declare_local([bor]vm, c, ast.stmts[stmt_id].names[vi], base_r + 4 + vi, ATTR_NONE);
+            vi = vi + 1;
+        };
+        var _b: int = compile_block(vm, ast, c, ast.stmts[stmt_id].block_a) || report;
+        var end_line: int = ast.blocks[ast.stmts[stmt_id].block_a].end_line;
+        leave_scope(vm, c, end_line, true);
+        patch_jump_here(vm, c, prep_jump);
+        emit_op(vm, c, value::make_op(value::OP_GEN_FOR_CALL, base_r, nvars, 0), end_line);
+        var loop_pc: int = emit_op(vm, c, value::make_op(value::OP_GEN_FOR_LOOP, base_r, 0, 0), end_line);
+        patch_jump_to(vm, c, loop_pc, body_start);
+        leave_scope(vm, c, end_line, true);
+    } else if (sk == STMT_BREAK) {
+        var[mut] sc: int = .len(c.fns[fi].scopes) - 1;
+        var[mut] found_loop: int = -1;
+        while (sc >= 0) {
+            if (c.fns[fi].scopes[sc].is_loop) { found_loop = sc; break; };
+            sc = sc - 1;
+        };
+        if (found_loop < 0) {
+            report value::make_err_syntax(c.chunk, line, "break outside loop", false);
+        };
+        var close_a: int = 0;
+        var loop_start_loc: int = c.fns[fi].scopes[found_loop].start_local;
+        if (scope_needs_close([bor]c, fi, loop_start_loc)) {
+            close_a = c.fns[fi].scopes[found_loop].base_reg + 1;
+        };
+        var jpc: int = emit_op(vm, c, value::make_op(value::OP_JUMP, close_a, 0, 0), line);
+        c.fns[fi].scopes[found_loop].break_jumps.push(jpc);
+    } else if (sk == STMT_GOTO) {
+        var lbl_name: str = ast.stmts[stmt_id].text;
+        var sc_depth: int = .len(c.fns[fi].scopes) - 1;
+        var nlocs: int = .len(c.fns[fi].locals);
+        var rtop: int = c.fns[fi].free_reg;
+        // Check visible backward labels first.
+        var[mut] li: int = .len(c.fns[fi].labels) - 1;
+        var[mut] matched: int = -1;
+        while (li >= 0) {
+            if (c.fns[fi].labels[li].name == lbl_name) { matched = li; break; };
+            li = li - 1;
+        };
+        if (matched >= 0) {
+            var target_pc: int = c.fns[fi].labels[matched].pc;
+            var target_reg: int = c.fns[fi].labels[matched].reg_top;
+            var target_locs: int = c.fns[fi].labels[matched].num_locals;
+            var close_a: int = 0;
+            if (scope_needs_close([bor]c, fi, target_locs)) {
+                close_a = target_reg + 1;
+            };
+            var jpc: int = emit_op(vm, c, value::make_op(value::OP_JUMP, close_a, 0, 0), line);
+            patch_jump_to(vm, c, jpc, target_pc);
+        } else {
+            var jpc: int = emit_op(vm, c, value::make_op(value::OP_JUMP, 0, 0, 0), line);
+            var gi: GotoInfo = {
+                name = lbl_name,
+                pc = jpc,
+                scope_depth = sc_depth,
+                num_locals = nlocs,
+                reg_top = rtop,
+                line = line,
+                resolved = false,
+            };
+            c.fns[fi].gotos.push([mov]gi);
+        };
+    } else if (sk == STMT_LABEL) {
+        var lbl_name: str = ast.stmts[stmt_id].text;
+        var sc_depth: int = .len(c.fns[fi].scopes) - 1;
+        // Reject duplicate label in the same block.
+        var[mut] li: int = 0;
+        while (li < .len(c.fns[fi].labels)) {
+            if (c.fns[fi].labels[li].name == lbl_name and c.fns[fi].labels[li].scope_depth == sc_depth) {
+                report value::make_err_syntax(c.chunk, line, "label '" + lbl_name + "' already defined", false);
+            };
+            li = li + 1;
+        };
+        var lbl: LabelInfo = {
+            name = lbl_name,
+            pc = cur_pc([bor]vm, [bor]c),
+            scope_depth = sc_depth,
+            num_locals = .len(c.fns[fi].locals),
+            reg_top = c.fns[fi].free_reg,
+            line = line,
+            at_block_end = is_last_in_block,
+        };
+        c.fns[fi].labels.push(lbl);
+        var _rg: int = resolve_gotos_for_label(vm, c, [bor]lbl) || report;
+    } else if (sk == STMT_RETURN) {
+        var nret: int = .len(ast.stmts[stmt_id].exprs);
+        if (nret == 0) {
+            emit_op(vm, c, value::make_op(value::OP_RETURN, 0, 0, 0), line);
+        } else if (nret == 1) {
+            var re: int = ast.stmts[stmt_id].exprs[0];
+            var rk: int = ast.exprs[re].kind;
+            // Proper tail call when returning a single non-parenthesized call with no active <close> vars.
+            if ((rk == EXPR_CALL or rk == EXPR_METHOD_CALL) and not c.fns[fi].has_any_close) {
+                var saved: int = c.fns[fi].free_reg;
+                var call_base: int = alloc_reg(c, line) || report;
+                var[mut] extra_self: int = 0;
+                if (rk == EXPR_METHOD_CALL) {
+                    var _sr: int = alloc_reg(c, line) || report;
+                    var obj_r: int = alloc_reg(c, line) || report;
+                    var _o: int = compile_expr_into(vm, ast, c, ast.exprs[re].left, obj_r, 1) || report;
+                    var mk: int = add_str_const(vm, c, ast.exprs[re].text);
+                    emit_op(vm, c, value::make_op_rk(value::OP_METHOD, call_base, obj_r, false, mk, true), line);
+                    set_free_reg(c, call_base + 2);
+                    extra_self = 1;
+                } else {
+                    var _f: int = compile_expr_into(vm, ast, c, ast.exprs[re].left, call_base, 1) || report;
+                    set_free_reg(c, call_base + 1);
+                };
+                var nargs: int = .len(ast.exprs[re].args);
+                var[mut] var_args: bol = false;
+                var[mut] ai: int = 0;
+                while (ai < nargs) {
+                    var arg_r: int = alloc_reg(c, line) || report;
+                    var arg_e: int = ast.exprs[re].args[ai];
+                    if (ai == nargs - 1 and is_multi_expr(ast, arg_e)) {
+                        var _a: int = compile_expr_into(vm, ast, c, arg_e, arg_r, value::VAR_MULTI) || report;
+                        var_args = true;
+                    } else {
+                        var _a: int = compile_expr_into(vm, ast, c, arg_e, arg_r, 1) || report;
+                    };
+                    ai = ai + 1;
+                };
+                var ac: int = nargs + extra_self;
+                if (var_args) { ac = value::VAR_MULTI; };
+                emit_op(vm, c, value::make_op(value::OP_TAIL_CALL, call_base, ac, 0), line);
+                set_free_reg(c, saved);
+            } else if (is_multi_expr(ast, re)) {
+                var saved: int = c.fns[fi].free_reg;
+                var base_r: int = reserve_regs(c, 1, line) || report;
+                var _r: int = compile_expr_into(vm, ast, c, re, base_r, value::VAR_MULTI) || report;
+                emit_op(vm, c, value::make_op(value::OP_RETURN, base_r, value::VAR_MULTI, 0), line);
+                set_free_reg(c, saved);
+            } else {
+                var saved: int = c.fns[fi].free_reg;
+                var r0: int = alloc_reg(c, line) || report;
+                var _r: int = compile_expr_into(vm, ast, c, re, r0, 1) || report;
+                emit_op(vm, c, value::make_op(value::OP_RETURN, r0, 1, 0), line);
+                set_free_reg(c, saved);
+            };
+        } else {
+            var saved: int = c.fns[fi].free_reg;
+            var base_r: int = reserve_regs(c, nret, line) || report;
+            var last_e: int = ast.stmts[stmt_id].exprs[nret - 1];
+            var last_multi: bol = is_multi_expr(ast, last_e);
+            var _ex: int = compile_stmt_explist_into(vm, ast, c, stmt_id, base_r, value::VAR_MULTI, line) || report;
+            var rcnt: int = nret;
+            if (last_multi) { rcnt = value::VAR_MULTI; };
+            emit_op(vm, c, value::make_op(value::OP_RETURN, base_r, rcnt, 0), line);
+            set_free_reg(c, saved);
+        };
+    };
+    return 0;
+};
+
+fun trailing_only_labels(ast[bor]: Ast, block_id: int, from_idx: int): bol = {
+    var n: int = .len(ast.blocks[block_id].stmts);
+    var[mut] i: int = from_idx + 1;
+    while (i < n) {
+        var sid: int = ast.blocks[block_id].stmts[i];
+        if (ast.stmts[sid].kind != STMT_LABEL) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+pro compile_block(vm[mut, bor]: heap::Vm, ast[bor]: Ast, c[mut, bor]: Compiler, block_id: int): int / value::LuaErr = {
+    var n: int = .len(ast.blocks[block_id].stmts);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var sid: int = ast.blocks[block_id].stmts[i];
+        var at_end: bol = trailing_only_labels(ast, block_id, i);
+        var _s: int = compile_stmt(vm, ast, c, sid, at_end) || report;
+        i = i + 1;
+    };
+    return 0;
+};
+
+pro finish_fn(vm[mut, bor]: heap::Vm, c[mut, bor]: Compiler, end_line: int): int / value::LuaErr = {
+    var fi: int = .len(c.fns) - 1;
+    emit_op(vm, c, value::make_op(value::OP_RETURN, 0, 0, 0), end_line);
+    leave_scope(vm, c, end_line, false);
+    // Verify all gotos were resolved.
+    var gn: int = .len(c.fns[fi].gotos);
+    var[mut] gi: int = 0;
+    while (gi < gn) {
+        if (not c.fns[fi].gotos[gi].resolved) {
+            report value::make_err_syntax(c.chunk, c.fns[fi].gotos[gi].line,
+                "no visible label '" + c.fns[fi].gotos[gi].name + "' for <goto>", false);
+        };
+        gi = gi + 1;
+    };
+    var pid: int = c.fns[fi].proto_id;
+    // Sort debug_locals into declaration order (start_pc ASC, reg ASC).
+    var dlen: int = .len(vm.protos[pid].debug_locals);
+    var[mut] di: int = 1;
+    while (di < dlen) {
+        var key_dl: value::DebugLocal = vm.protos[pid].debug_locals[di];
+        var[mut] dj: int = di - 1;
+        while (dj >= 0) {
+            var prev_spc: int = vm.protos[pid].debug_locals[dj].start_pc;
+            var prev_reg: int = vm.protos[pid].debug_locals[dj].reg;
+            if (prev_spc > key_dl.start_pc or (prev_spc == key_dl.start_pc and prev_reg > key_dl.reg)) {
+                var mv: value::DebugLocal = vm.protos[pid].debug_locals[dj];
+                vm.protos[pid].debug_locals[dj + 1] = mv;
+                dj = dj - 1;
+            } else {
+                break;
+            };
+        };
+        vm.protos[pid].debug_locals[dj + 1] = key_dl;
+        di = di + 1;
+    };
+    var needed: int = c.fns[fi].max_reg;
+    if (needed < 2) { needed = 2; };
+    vm.protos[pid].stack_size = needed;
+    c.fns.pop();
+    return pid;
+};
+
+pro compile_func_def(vm[mut, bor]: heap::Vm, ast[bor]: Ast, c[mut, bor]: Compiler, fidx: int): int / value::LuaErr = {
+    var parent_fi: int = .len(c.fns) - 1;
+    var parent_pid: int = c.fns[parent_fi].proto_id;
+    var pid: int = heap::proto_new(vm, c.chunk);
+    var line_def: int = ast.funcs[fidx].line_defined;
+    var last_line: int = ast.funcs[fidx].last_line_defined;
+    var nparams: int = .len(ast.funcs[fidx].params);
+    var is_va: bol = ast.funcs[fidx].is_vararg;
+
+    vm.protos[pid].line_defined = line_def;
+    vm.protos[pid].last_line_defined = last_line;
+    vm.protos[pid].num_params = nparams;
+    vm.protos[pid].is_vararg = is_va;
+
+    var fns_new: FnState = {
+        proto_id = pid,
+        locals = {},
+        upvals = {},
+        scopes = {},
+        labels = {},
+        gotos = {},
+        free_reg = 0,
+        max_reg = 2,
+        is_vararg = is_va,
+        has_any_close = false,
+    };
+    c.fns.push([mov]fns_new);
+    enter_scope(c, false);
+    var _pr: int = reserve_regs(c, nparams, line_def) || report;
+    var[mut] pi: int = 0;
+    while (pi < nparams) {
+        declare_local([bor]vm, c, ast.funcs[fidx].params[pi], pi, ATTR_NONE);
+        pi = pi + 1;
+    };
+    var body_blk: int = ast.funcs[fidx].body_block;
+    var _cb: int = compile_block(vm, ast, c, body_blk) || report;
+    var child_pid: int = finish_fn(vm, c, last_line) || report;
+    var child_slot: int = .len(vm.protos[parent_pid].protos);
+    vm.protos[parent_pid].protos.push(child_pid);
+    return child_slot;
+};
+
+// Compile Lua source bytes into a top-level PrototypeId.
+pro[exp] compile_source_proto(vm[mut, bor]: heap::Vm, src[bor]: vec[u8], chunk_name: str): int / value::LuaErr = {
+    var ast: Ast = parse_chunk(src, chunk_name) || report;
+    var pid: int = heap::proto_new(vm, chunk_name);
+    vm.protos[pid].line_defined = 0;
+    vm.protos[pid].last_line_defined = 0;
+    vm.protos[pid].num_params = 0;
+    vm.protos[pid].is_vararg = true;
+
+    var[mut] c: Compiler = {
+        chunk = chunk_name,
+        fns = {
+            {
+                proto_id = pid,
+                locals = {},
+                upvals = {},
+                scopes = {},
+                labels = {},
+                gotos = {},
+                free_reg = 0,
+                max_reg = 2,
+                is_vararg = true,
+                has_any_close = false,
+            },
+        },
+    };
+    // Top-level chunk upvalue 0 is always _ENV.
+    add_upval_to_fn(vm, [mut, bor]c, 0, "_ENV", true, 0, false);
+    enter_scope([mut, bor]c, false);
+    var root_blk: int = ast.root_block;
+    var _cb: int = compile_block(vm, [bor]ast, [mut, bor]c, root_blk) || report;
+    var end_line: int = ast.blocks[root_blk].end_line;
+    var out_pid: int = finish_fn(vm, [mut, bor]c, end_line) || report;
+    return out_pid;
+};
+
+// Load a text or binary chunk (respecting mode "t"/"b"/"bt" and functional mode) into a ClosureId.
+pro[exp] load_chunk(vm[mut, bor]: heap::Vm, src[bor]: vec[u8], chunk_name: str, mode: str, env_val: value::Value): int / value::LuaErr = {
+    var is_bin: bol = .len(src) >= 1 and value::u8_to_int(src[0]) == 27;
+    if (is_bin) {
+        if (vm.functional) {
+            report value::make_err_syntax(chunk_name, 1, "cannot load binary chunks in functional mode", false);
+        };
+        if (not std::strn::contains(mode, "b")) {
+            report value::make_err_syntax(chunk_name, 1, "attempt to load a binary chunk (mode is '" + mode + "')", false);
+        };
+        var pid: int = undump_proto(vm, src) || report;
+        var[mut] uvs: vec[int] = {};
+        if (.len(vm.protos[pid].upvalues) > 0) {
+            var env_uv: int = heap::upvalue_new_closed(vm, env_val);
+            uvs.push(env_uv);
+            var[mut] ui: int = 1;
+            while (ui < .len(vm.protos[pid].upvalues)) {
+                uvs.push(heap::upvalue_new_closed(vm, value::Value::Nil));
+                ui = ui + 1;
+            };
+        };
+        return heap::closure_new(vm, pid, [mov]uvs);
+    };
+    if (not std::strn::contains(mode, "t")) {
+        report value::make_err_syntax(chunk_name, 1, "attempt to load a text chunk (mode is '" + mode + "')", false);
+    };
+    var pid: int = compile_source_proto(vm, src, chunk_name) || report;
+    var env_uv: int = heap::upvalue_new_closed(vm, env_val);
+    return heap::closure_new(vm, pid, { env_uv });
+};

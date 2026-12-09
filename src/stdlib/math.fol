@@ -1,0 +1,413 @@
+// Lua 5.4 math standard library (standard and deterministic RNG).
+
+con MATH_ABS: int = 1;
+con MATH_ACOS: int = 2;
+con MATH_ASIN: int = 3;
+con MATH_ATAN: int = 4;
+con MATH_CEIL: int = 5;
+con MATH_COS: int = 6;
+con MATH_DEG: int = 7;
+con MATH_EXP: int = 8;
+con MATH_FLOOR: int = 9;
+con MATH_FMOD: int = 10;
+con MATH_LOG: int = 11;
+con MATH_MAX: int = 12;
+con MATH_MIN: int = 13;
+con MATH_MODF: int = 14;
+con MATH_RAD: int = 15;
+con MATH_RANDOM: int = 16;
+con MATH_RANDOMSEED: int = 17;
+con MATH_SIN: int = 18;
+con MATH_SQRT: int = 19;
+con MATH_TAN: int = 20;
+con MATH_TOINTEGER: int = 21;
+con MATH_TYPE: int = 22;
+con MATH_ULT: int = 23;
+
+pro[exp] load_math(v[mut, bor]: heap::Vm): non = {
+    var mt: int = heap::table_new(v, 0, 32);
+    heap::register_native(v, mt, "abs", NK_MATH, MATH_ABS);
+    heap::register_native(v, mt, "acos", NK_MATH, MATH_ACOS);
+    heap::register_native(v, mt, "asin", NK_MATH, MATH_ASIN);
+    heap::register_native(v, mt, "atan", NK_MATH, MATH_ATAN);
+    heap::register_native(v, mt, "ceil", NK_MATH, MATH_CEIL);
+    heap::register_native(v, mt, "cos", NK_MATH, MATH_COS);
+    heap::register_native(v, mt, "deg", NK_MATH, MATH_DEG);
+    heap::register_native(v, mt, "exp", NK_MATH, MATH_EXP);
+    heap::register_native(v, mt, "floor", NK_MATH, MATH_FLOOR);
+    heap::register_native(v, mt, "fmod", NK_MATH, MATH_FMOD);
+    heap::register_native(v, mt, "log", NK_MATH, MATH_LOG);
+    heap::register_native(v, mt, "max", NK_MATH, MATH_MAX);
+    heap::register_native(v, mt, "min", NK_MATH, MATH_MIN);
+    heap::register_native(v, mt, "modf", NK_MATH, MATH_MODF);
+    heap::register_native(v, mt, "rad", NK_MATH, MATH_RAD);
+    heap::register_native(v, mt, "random", NK_MATH, MATH_RANDOM);
+    heap::register_native(v, mt, "randomseed", NK_MATH, MATH_RANDOMSEED);
+    heap::register_native(v, mt, "sin", NK_MATH, MATH_SIN);
+    heap::register_native(v, mt, "sqrt", NK_MATH, MATH_SQRT);
+    heap::register_native(v, mt, "tan", NK_MATH, MATH_TAN);
+    heap::register_native(v, mt, "tointeger", NK_MATH, MATH_TOINTEGER);
+    heap::register_native(v, mt, "type", NK_MATH, MATH_TYPE);
+    heap::register_native(v, mt, "ult", NK_MATH, MATH_ULT);
+
+    heap::set_field_str(v, mt, "pi", value::Value::Float(std::nums::PI));
+    heap::set_field_str(v, mt, "huge", value::Value::Float(value::pos_inf()));
+    heap::set_field_str(v, mt, "maxinteger", value::Value::Int(value::INT_MAX));
+    heap::set_field_str(v, mt, "mininteger", value::Value::Int(value::int_min()));
+    heap::set_global_str(v, "math", value::Value::Table(mt));
+    return;
+};
+
+// Advance xorshift64* PRNG on VM state.
+pro next_rand_u64(v[mut, bor]: heap::Vm): int = {
+    var[mut] x: int = v.rng_state;
+    if (x == 0) { x = 88172645463325252; };
+    x = .bit_xor(x, .ushr(x, 12));
+    x = .bit_xor(x, .shl(x, 25));
+    x = .bit_xor(x, .ushr(x, 27));
+    v.rng_state = x;
+    return .wrapping_mul(x, 2685821657736338717);
+};
+
+fun flt_or_int_result(f: flt): value::Value = {
+    var io: opt[int] = value::flt_to_exact_int(f);
+    when(io) {
+        on(iv) { return value::Value::Int(iv); }
+        * { return value::Value::Float(f); }
+    };
+};
+
+fun norm_flt(is_func: bol, f: flt): value::Value = {
+    if (is_func) { return value::Value::Float(value::normalize_nan(f)); };
+    return value::Value::Float(f);
+};
+
+// Portable IEEE-754 exp matching musl/libm e_exp.c across platforms.
+fun portable_exp(x: flt): flt = {
+    if (.is_nan(x)) { return value::normalize_nan(x); };
+    if (x >= 709.78271289338397) { return value::pos_inf(); };
+    if (x <= -745.1332191019412) { return 0.0; };
+    var ax: flt = .flt_abs(x);
+    if (ax < 0.000000003725290298461914) { return 1.0 + x; };
+    var ln2_hi: flt = .flt_from_bits(4604418534311723008);
+    var ln2_lo: flt = .flt_from_bits(4461442080421002358);
+    var inv_ln2: flt = .flt_from_bits(4609176140021203710);
+    var p1: flt = .flt_from_bits(4595172819793696062);
+    var p2: flt = .flt_from_bits(-4654820494858601069);
+    var p3: flt = .flt_from_bits(4544508515198557740);
+    var p4: flt = .flt_from_bits(-4702957295668925455);
+    var p5: flt = .flt_from_bits(4496342204012209360);
+    var k: int = .flt_to_int(.flt_floor_f(inv_ln2 * x + 0.5));
+    var kf: flt = .int_to_flt(k);
+    var hi: flt = x - kf * ln2_hi;
+    var lo: flt = kf * ln2_lo;
+    var r: flt = hi - lo;
+    var t: flt = r * r;
+    var c: flt = r - t * (p1 + t * (p2 + t * (p3 + t * (p4 + t * p5))));
+    var y: flt = 1.0 - ((lo - (r * c) / (2.0 - c)) - hi);
+    if (k == 0) { return y; };
+    var ybits: int = .flt_bits(y);
+    if (k < -1021) {
+        var scaled: flt = .flt_from_bits(ybits + .shl(k + 54, 52));
+        return scaled * .flt_from_bits(4363989167891677184);
+    };
+    return .flt_from_bits(ybits + .shl(k, 52));
+};
+
+pro call_math(v[mut, bor]: heap::Vm, tid: int, tag: int, base: int, argc: int, ret_dest: int, exp_ret: int): vm::NativeOutcome = {
+    var is_func: bol = v.functional;
+    when(tag) {
+        case(MATH_ABS) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'abs' (number expected)"); };
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            when([bor]av) {
+                is(value::Value::Int(i)) {
+                    if (i < 0) { return ret_one(v, tid, ret_dest, value::Value::Int(.wrapping_sub(0, i))); };
+                    return ret_one(v, tid, ret_dest, value::Value::Int(i));
+                }
+                * {
+                    var f: flt = check_flt_arg([bor]v, tid, base, argc, 0, "abs") || on(e) { return ret_err(e); };
+                    return ret_one(v, tid, ret_dest, norm_flt(is_func, .flt_abs(f)));
+                }
+            };
+        }
+        case(MATH_ACOS) {
+            var x: flt = check_flt_arg([bor]v, tid, base, argc, 0, "acos") || on(e) { return ret_err(e); };
+            if (x < -1.0 or x > 1.0 or .is_nan(x)) {
+                return ret_one(v, tid, ret_dest, norm_flt(is_func, value::canonical_nan()));
+            };
+            return ret_one(v, tid, ret_dest, norm_flt(is_func, .acos(x)));
+        }
+        case(MATH_ASIN) {
+            var x: flt = check_flt_arg([bor]v, tid, base, argc, 0, "asin") || on(e) { return ret_err(e); };
+            if (x < -1.0 or x > 1.0 or .is_nan(x)) {
+                return ret_one(v, tid, ret_dest, norm_flt(is_func, value::canonical_nan()));
+            };
+            return ret_one(v, tid, ret_dest, norm_flt(is_func, .asin(x)));
+        }
+        case(MATH_ATAN) {
+            var y: flt = check_flt_arg([bor]v, tid, base, argc, 0, "atan") || on(e) { return ret_err(e); };
+            if (argc >= 2 and not value::is_nil([bor]v.threads[tid].stack[base + 1])) {
+                var x: flt = check_flt_arg([bor]v, tid, base, argc, 1, "atan") || on(e) { return ret_err(e); };
+                return ret_one(v, tid, ret_dest, norm_flt(is_func, .atan2(y, x)));
+            };
+            return ret_one(v, tid, ret_dest, norm_flt(is_func, .atan(y)));
+        }
+        case(MATH_CEIL) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'ceil' (number expected)"); };
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            when([bor]av) {
+                is(value::Value::Int(i)) { return ret_one(v, tid, ret_dest, value::Value::Int(i)); }
+                * {
+                    var x: flt = check_flt_arg([bor]v, tid, base, argc, 0, "ceil") || on(e) { return ret_err(e); };
+                    var cf: flt = .flt_ceil_f(x);
+                    if (v.functional) { cf = value::normalize_nan(cf); };
+                    return ret_one(v, tid, ret_dest, flt_or_int_result(cf));
+                }
+            };
+        }
+        case(MATH_FLOOR) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'floor' (number expected)"); };
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            when([bor]av) {
+                is(value::Value::Int(i)) { return ret_one(v, tid, ret_dest, value::Value::Int(i)); }
+                * {
+                    var x: flt = check_flt_arg([bor]v, tid, base, argc, 0, "floor") || on(e) { return ret_err(e); };
+                    var ff: flt = .flt_floor_f(x);
+                    if (v.functional) { ff = value::normalize_nan(ff); };
+                    return ret_one(v, tid, ret_dest, flt_or_int_result(ff));
+                }
+            };
+        }
+        case(MATH_COS) {
+            var x: flt = check_flt_arg([bor]v, tid, base, argc, 0, "cos") || on(e) { return ret_err(e); };
+            return ret_one(v, tid, ret_dest, norm_flt(is_func, .cos(x)));
+        }
+        case(MATH_SIN) {
+            var x: flt = check_flt_arg([bor]v, tid, base, argc, 0, "sin") || on(e) { return ret_err(e); };
+            return ret_one(v, tid, ret_dest, norm_flt(is_func, .sin(x)));
+        }
+        case(MATH_TAN) {
+            var x: flt = check_flt_arg([bor]v, tid, base, argc, 0, "tan") || on(e) { return ret_err(e); };
+            return ret_one(v, tid, ret_dest, norm_flt(is_func, .tan(x)));
+        }
+        case(MATH_DEG) {
+            var x: flt = check_flt_arg([bor]v, tid, base, argc, 0, "deg") || on(e) { return ret_err(e); };
+            return ret_one(v, tid, ret_dest, norm_flt(is_func, x * (180.0 / std::nums::PI)));
+        }
+        case(MATH_RAD) {
+            var x: flt = check_flt_arg([bor]v, tid, base, argc, 0, "rad") || on(e) { return ret_err(e); };
+            return ret_one(v, tid, ret_dest, norm_flt(is_func, x * (std::nums::PI / 180.0)));
+        }
+        case(MATH_EXP) {
+            var x: flt = check_flt_arg([bor]v, tid, base, argc, 0, "exp") || on(e) { return ret_err(e); };
+            if (is_func) {
+                return ret_one(v, tid, ret_dest, norm_flt(is_func, portable_exp(x)));
+            };
+            return ret_one(v, tid, ret_dest, norm_flt(is_func, .exp(x)));
+        }
+        case(MATH_SQRT) {
+            var x: flt = check_flt_arg([bor]v, tid, base, argc, 0, "sqrt") || on(e) { return ret_err(e); };
+            if (x < 0.0 or .is_nan(x)) {
+                return ret_one(v, tid, ret_dest, norm_flt(is_func, value::canonical_nan()));
+            };
+            return ret_one(v, tid, ret_dest, norm_flt(is_func, .sqrt(x)));
+        }
+        case(MATH_LOG) {
+            var x: flt = check_flt_arg([bor]v, tid, base, argc, 0, "log") || on(e) { return ret_err(e); };
+            var[mut] has_b: bol = false;
+            var[mut] b: flt = 0.0;
+            if (argc >= 2 and not value::is_nil([bor]v.threads[tid].stack[base + 1])) {
+                b = check_flt_arg([bor]v, tid, base, argc, 1, "log") || on(e) { return ret_err(e); };
+                has_b = true;
+            };
+            if (x < 0.0 or .is_nan(x)) {
+                return ret_one(v, tid, ret_dest, norm_flt(is_func, value::canonical_nan()));
+            };
+            if (x == 0.0) {
+                if (has_b and b > 0.0 and b < 1.0) {
+                    return ret_one(v, tid, ret_dest, value::Value::Float(value::pos_inf()));
+                };
+                return ret_one(v, tid, ret_dest, value::Value::Float(value::neg_inf()));
+            };
+            if (has_b) {
+                if (b <= 0.0 or .is_nan(b)) {
+                    return ret_one(v, tid, ret_dest, norm_flt(is_func, value::canonical_nan()));
+                };
+                if (b == 2.0) { return ret_one(v, tid, ret_dest, norm_flt(is_func, .log2(x))); };
+                if (b == 10.0) { return ret_one(v, tid, ret_dest, norm_flt(is_func, .log10(x))); };
+                return ret_one(v, tid, ret_dest, norm_flt(is_func, .ln(x) / .ln(b)));
+            };
+            return ret_one(v, tid, ret_dest, norm_flt(is_func, .ln(x)));
+        }
+        case(MATH_FMOD) {
+            if (argc < 2) { return ret_err("bad argument #2 to 'fmod' (number expected)"); };
+            var a: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var b: value::Value = arg_at([bor]v, tid, base, argc, 1);
+            var[mut] both_int: bol = false;
+            var[mut] ia: int = 0;
+            var[mut] ib: int = 0;
+            when([bor]a) {
+                is(value::Value::Int(xa)) {
+                    when([bor]b) { is(value::Value::Int(xb)) { ia = xa; ib = xb; both_int = true; } * {} };
+                }
+                * {}
+            };
+            if (both_int) {
+                if (ib == 0) { return ret_err("bad argument #2 to 'fmod' (zero)"); };
+                if (ib == -1) { return ret_one(v, tid, ret_dest, value::Value::Int(0)); };
+                return ret_one(v, tid, ret_dest, value::Value::Int(ia % ib));
+            };
+            var fa: flt = check_flt_arg([bor]v, tid, base, argc, 0, "fmod") || on(e) { return ret_err(e); };
+            var fb: flt = check_flt_arg([bor]v, tid, base, argc, 1, "fmod") || on(e) { return ret_err(e); };
+            return ret_one(v, tid, ret_dest, norm_flt(is_func, .flt_rem(fa, fb)));
+        }
+        case(MATH_MODF) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'modf' (number expected)"); };
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            when([bor]av) {
+                is(value::Value::Int(i)) {
+                    return ret_two(v, tid, ret_dest, value::Value::Int(i), value::Value::Float(0.0));
+                }
+                * {
+                    var x: flt = check_flt_arg([bor]v, tid, base, argc, 0, "modf") || on(e) { return ret_err(e); };
+                    if (.is_inf(x)) {
+                        return ret_two(v, tid, ret_dest, value::Value::Float(x), value::Value::Float(0.0));
+                    };
+                    if (.is_nan(x)) {
+                        var nan_v: value::Value = norm_flt(is_func, x);
+                        return ret_two(v, tid, ret_dest, nan_v, nan_v);
+                    };
+                    var tr: flt = .flt_trunc_f(x);
+                    var frac: flt = x - tr;
+                    if (frac == 0.0) { frac = 0.0; };
+                    return ret_two(v, tid, ret_dest, norm_flt(is_func, tr), norm_flt(is_func, frac));
+                }
+            };
+        }
+        case(MATH_MAX) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'max' (value expected)"); };
+            var[mut] best: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var[mut] i: int = 1;
+            while (i < argc) {
+                var cur: value::Value = arg_at([bor]v, tid, base, argc, i);
+                var mo: vm::MetaOutcome = vm::meta_lt([bor]v, best, cur) || on(e) { return ret_err(e); };
+                when([bor]mo) {
+                    is(vm::MetaOutcome::DoneBool(lt)) { if (lt) { best = cur; }; }
+                    is(vm::MetaOutcome::Call(_)) {
+                        var src: str = "local n=select('#',...) local best=... for i=2,n do local x=select(i,...) if best<x then best=x end end return best";
+                        return dispatch_table_meta_lua(v, tid, "_MATH_M_MAX", src, base, argc, ret_dest, exp_ret);
+                    }
+                    * {}
+                };
+                i = i + 1;
+            };
+            return ret_one(v, tid, ret_dest, best);
+        }
+        case(MATH_MIN) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'min' (value expected)"); };
+            var[mut] best: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var[mut] i: int = 1;
+            while (i < argc) {
+                var cur: value::Value = arg_at([bor]v, tid, base, argc, i);
+                var mo: vm::MetaOutcome = vm::meta_lt([bor]v, cur, best) || on(e) { return ret_err(e); };
+                when([bor]mo) {
+                    is(vm::MetaOutcome::DoneBool(lt)) { if (lt) { best = cur; }; }
+                    is(vm::MetaOutcome::Call(_)) {
+                        var src: str = "local n=select('#',...) local best=... for i=2,n do local x=select(i,...) if x<best then best=x end end return best";
+                        return dispatch_table_meta_lua(v, tid, "_MATH_M_MIN", src, base, argc, ret_dest, exp_ret);
+                    }
+                    * {}
+                };
+                i = i + 1;
+            };
+            return ret_one(v, tid, ret_dest, best);
+        }
+        case(MATH_TOINTEGER) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'tointeger' (value expected)"); };
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var io: opt[int] = vm::coerce_int_strict([bor]av);
+            when(io) {
+                on(iv) { return ret_one(v, tid, ret_dest, value::Value::Int(iv)); }
+                * { return ret_one(v, tid, ret_dest, value::Value::Nil); }
+            };
+        }
+        case(MATH_TYPE) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'type' (value expected)"); };
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            when([bor]av) {
+                is(value::Value::Int(_)) {
+                    var sid: int = heap::intern_str(v, "integer");
+                    return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+                }
+                is(value::Value::Float(_)) {
+                    var sid: int = heap::intern_str(v, "float");
+                    return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+                }
+                * { return ret_one(v, tid, ret_dest, value::Value::Nil); }
+            };
+        }
+        case(MATH_ULT) {
+            var a: int = check_int_arg([bor]v, tid, base, argc, 0, "ult") || on(e) { return ret_err(e); };
+            var b: int = check_int_arg([bor]v, tid, base, argc, 1, "ult") || on(e) { return ret_err(e); };
+            return ret_one(v, tid, ret_dest, value::Value::Bool(.ult(a, b)));
+        }
+        case(MATH_RANDOMSEED) {
+            var[mut] s1: int = 0;
+            var[mut] s2: int = 0;
+            if (argc == 0 or value::is_nil([bor]v.threads[tid].stack[base])) {
+                s1 = .random_int(1, value::INT_MAX);
+                s2 = .random_int(1, value::INT_MAX);
+            } else {
+                s1 = check_int_arg([bor]v, tid, base, argc, 0, "randomseed") || on(e) { return ret_err(e); };
+                if (argc >= 2 and not value::is_nil([bor]v.threads[tid].stack[base + 1])) {
+                    s2 = check_int_arg([bor]v, tid, base, argc, 1, "randomseed") || on(e) { return ret_err(e); };
+                };
+            };
+            var mixed: int = .bit_xor(s1, .rotl(s2, 31));
+            if (mixed == 0) { mixed = 88172645463325252; };
+            v.rng_state = mixed;
+            v.rng_state2 = s2;
+            return ret_two(v, tid, ret_dest, value::Value::Int(s1), value::Value::Int(s2));
+        }
+        case(MATH_RANDOM) {
+            if (argc == 0) {
+                var r: int = next_rand_u64(v);
+                var bits53: int = .ushr(r, 11);
+                var f: flt = .int_to_flt(bits53) * (2.0 ^ -53.0);
+                return ret_one(v, tid, ret_dest, value::Value::Float(f));
+            };
+            var low: int = 1;
+            var[mut] lo: int = 1;
+            var[mut] hi: int = 1;
+            if (argc == 1) {
+                hi = check_int_arg([bor]v, tid, base, argc, 0, "random") || on(e) { return ret_err(e); };
+                if (hi == 0) {
+                    var r_u64: int = next_rand_u64(v);
+                    return ret_one(v, tid, ret_dest, value::Value::Int(r_u64));
+                };
+                if (hi < 1) { return ret_err("bad argument #1 to 'random' (interval is empty)"); };
+                lo = low;
+            } else if (argc == 2) {
+                lo = check_int_arg([bor]v, tid, base, argc, 0, "random") || on(e) { return ret_err(e); };
+                hi = check_int_arg([bor]v, tid, base, argc, 1, "random") || on(e) { return ret_err(e); };
+                if (lo > hi) { return ret_err("bad argument #1 to 'random' (interval is empty)"); };
+            } else {
+                return ret_err("wrong number of arguments to 'random'");
+            };
+            var span: int = .wrapping_sub(hi, lo);
+            var r: int = next_rand_u64(v);
+            if (span == -1) {
+                return ret_one(v, tid, ret_dest, value::Value::Int(r));
+            };
+            var pos_r: int = .bit_and(r, value::INT_MAX);
+            var range_plus: int = .wrapping_add(span, 1);
+            if (range_plus <= 0) {
+                return ret_one(v, tid, ret_dest, value::Value::Int(.wrapping_add(lo, .bit_and(r, span))));
+            };
+            var offset: int = pos_r % range_plus;
+            return ret_one(v, tid, ret_dest, value::Value::Int(.wrapping_add(lo, offset)));
+        }
+        * { return ret_err("unknown math function"); }
+    };
+};

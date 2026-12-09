@@ -1,0 +1,796 @@
+// Lua 5.4 AST arena and recursive-descent / Pratt parser.
+
+con[exp] MAX_PARSE_DEPTH: int = 120;
+
+// Local attribute flags.
+con[exp] ATTR_NONE: int = 0;
+con[exp] ATTR_CONST: int = 1;
+con[exp] ATTR_CLOSE: int = 2;
+
+// Expression kinds.
+con[exp] EXPR_NIL: int = 0;
+con[exp] EXPR_BOOL: int = 1;
+con[exp] EXPR_INT: int = 2;
+con[exp] EXPR_FLOAT: int = 3;
+con[exp] EXPR_STRING: int = 4;
+con[exp] EXPR_VARARG: int = 5;
+con[exp] EXPR_NAME: int = 6;
+con[exp] EXPR_FIELD: int = 7;
+con[exp] EXPR_INDEX: int = 8;
+con[exp] EXPR_CALL: int = 9;
+con[exp] EXPR_METHOD_CALL: int = 10;
+con[exp] EXPR_UNARY: int = 11;
+con[exp] EXPR_BINARY: int = 12;
+con[exp] EXPR_TABLE: int = 13;
+con[exp] EXPR_FUNC: int = 14;
+con[exp] EXPR_PAREN: int = 15;
+
+// Statement kinds.
+con[exp] STMT_LOCAL: int = 0;
+con[exp] STMT_ASSIGN: int = 1;
+con[exp] STMT_CALL: int = 2;
+con[exp] STMT_DO: int = 3;
+con[exp] STMT_WHILE: int = 4;
+con[exp] STMT_REPEAT: int = 5;
+con[exp] STMT_IF: int = 6;
+con[exp] STMT_NUM_FOR: int = 7;
+con[exp] STMT_GEN_FOR: int = 8;
+con[exp] STMT_FUNC_DECL: int = 9;
+con[exp] STMT_LOCAL_FUNC: int = 10;
+con[exp] STMT_BREAK: int = 11;
+con[exp] STMT_GOTO: int = 12;
+con[exp] STMT_LABEL: int = 13;
+con[exp] STMT_RETURN: int = 14;
+
+// Table field kinds.
+con[exp] TFIELD_LIST: int = 0;
+con[exp] TFIELD_NAME: int = 1;
+con[exp] TFIELD_INDEX: int = 2;
+
+typ[exp] TableField: rec = {
+    kind: int,
+    name: str,
+    key_expr: int,
+    val_expr: int,
+};
+
+typ[exp] IfBranch: rec = {
+    cond_expr: int,
+    block_id: int,
+    line: int,
+};
+
+typ[exp] FuncDef: rec = {
+    params: vec[str],
+    is_vararg: bol,
+    body_block: int,
+    line_defined: int,
+    last_line_defined: int,
+};
+
+typ[exp] ExprNode: rec = {
+    kind: int,
+    line: int,
+    bol_val: bol,
+    int_val: int,
+    flt_val: flt,
+    text: str,
+    bytes: vec[u8],
+    op: int,
+    left: int,
+    right: int,
+    args: vec[int],
+    fields: vec[TableField],
+    func_idx: int,
+};
+
+typ[exp] StmtNode: rec = {
+    kind: int,
+    line: int,
+    names: vec[str],
+    attrs: vec[int],
+    targets: vec[int],
+    exprs: vec[int],
+    cond_expr: int,
+    block_a: int,
+    block_b: int,
+    branches: vec[IfBranch],
+    text: str,
+    func_idx: int,
+    is_method: bol,
+};
+
+typ[exp] BlockNode: rec = {
+    stmts: vec[int],
+    end_line: int,
+};
+
+typ[exp] Ast: rec = {
+    chunk: str,
+    root_block: int,
+    exprs: vec[ExprNode],
+    stmts: vec[StmtNode],
+    blocks: vec[BlockNode],
+    funcs: vec[FuncDef],
+};
+
+typ Parser: rec = {
+    pos: int,
+    depth: int,
+    ast: Ast,
+};
+
+fun default_expr(kind: int, line: int): ExprNode = {
+    return {
+        kind = kind,
+        line = line,
+        bol_val = false,
+        int_val = 0,
+        flt_val = 0.0,
+        text = "",
+        bytes = {},
+        op = 0,
+        left = -1,
+        right = -1,
+        args = {},
+        fields = {},
+        func_idx = -1,
+    };
+};
+
+fun default_stmt(kind: int, line: int): StmtNode = {
+    return {
+        kind = kind,
+        line = line,
+        names = {},
+        attrs = {},
+        targets = {},
+        exprs = {},
+        cond_expr = -1,
+        block_a = -1,
+        block_b = -1,
+        branches = {},
+        text = "",
+        func_idx = -1,
+        is_method = false,
+    };
+};
+
+pro add_expr(p[mut, bor]: Parser, node: ExprNode): int = {
+    var id: int = .len(p.ast.exprs);
+    p.ast.exprs.push([mov]node);
+    return id;
+};
+
+pro add_stmt(p[mut, bor]: Parser, node: StmtNode): int = {
+    var id: int = .len(p.ast.stmts);
+    p.ast.stmts.push([mov]node);
+    return id;
+};
+
+pro add_block(p[mut, bor]: Parser, node: BlockNode): int = {
+    var id: int = .len(p.ast.blocks);
+    p.ast.blocks.push([mov]node);
+    return id;
+};
+
+pro add_func(p[mut, bor]: Parser, def_node: FuncDef): int = {
+    var id: int = .len(p.ast.funcs);
+    p.ast.funcs.push([mov]def_node);
+    return id;
+};
+
+fun cur_kind(toks[bor]: vec[Token], p[bor]: Parser): int = {
+    return toks[p.pos].kind;
+};
+
+fun cur_line(toks[bor]: vec[Token], p[bor]: Parser): int = {
+    return toks[p.pos].line;
+};
+
+fun syntax_here(toks[bor]: vec[Token], p[bor]: Parser, msg: str): value::LuaErr = {
+    var k: int = toks[p.pos].kind;
+    return value::make_err_syntax(p.ast.chunk, toks[p.pos].line, msg, k == TOK_EOF);
+};
+
+pro expect_tok(toks[bor]: vec[Token], p[mut, bor]: Parser, want: int, msg: str): int / value::LuaErr = {
+    if (toks[p.pos].kind != want) {
+        report syntax_here(toks, [bor]p, msg);
+    };
+    var line: int = toks[p.pos].line;
+    p.pos = p.pos + 1;
+    return line;
+};
+
+pro expect_name(toks[bor]: vec[Token], p[mut, bor]: Parser, msg: str): str / value::LuaErr = {
+    if (toks[p.pos].kind != TOK_NAME) {
+        report syntax_here(toks, [bor]p, msg);
+    };
+    var name: str = toks[p.pos].text;
+    p.pos = p.pos + 1;
+    return name;
+};
+
+fun is_block_follow(k: int): bol = {
+    return k == TOK_EOF or k == TOK_ELSE or k == TOK_ELSEIF or k == TOK_END or k == TOK_UNTIL;
+};
+
+fun binop_left_prec(k: int): int = {
+    when(k) {
+        case(TOK_OR) { return 1; }
+        case(TOK_AND) { return 2; }
+        case(TOK_LT) { return 3; }
+        case(TOK_GT) { return 3; }
+        case(TOK_LE) { return 3; }
+        case(TOK_GE) { return 3; }
+        case(TOK_NEQ) { return 3; }
+        case(TOK_EQ) { return 3; }
+        case(TOK_PIPE) { return 4; }
+        case(TOK_TILDE) { return 5; }
+        case(TOK_AMP) { return 6; }
+        case(TOK_SHL) { return 7; }
+        case(TOK_SHR) { return 7; }
+        case(TOK_CONCAT) { return 8; }
+        case(TOK_PLUS) { return 9; }
+        case(TOK_MINUS) { return 9; }
+        case(TOK_STAR) { return 10; }
+        case(TOK_SLASH) { return 10; }
+        case(TOK_IDIV) { return 10; }
+        case(TOK_PERCENT) { return 10; }
+        case(TOK_CARET) { return 12; }
+        * { return 0; }
+    };
+};
+
+fun binop_right_prec(k: int): int = {
+    if (k == TOK_CONCAT) { return 7; };
+    if (k == TOK_CARET) { return 11; };
+    return binop_left_prec(k);
+};
+
+fun is_unop(k: int): bol = {
+    return k == TOK_MINUS or k == TOK_NOT or k == TOK_HASH or k == TOK_TILDE;
+};
+
+pro enter_depth(toks[bor]: vec[Token], p[mut, bor]: Parser): int / value::LuaErr = {
+    p.depth = p.depth + 1;
+    if (p.depth > MAX_PARSE_DEPTH) {
+        report value::make_err_syntax(p.ast.chunk, toks[p.pos].line, "chunk has too many syntax levels", false);
+    };
+    return 0;
+};
+
+pro parse_explist(toks[bor]: vec[Token], p[mut, bor]: Parser): vec[int] / value::LuaErr = {
+    var[mut] list: vec[int] = {};
+    var first: int = parse_expr(toks, p, 0) || report;
+    list.push(first);
+    while (toks[p.pos].kind == TOK_COMMA) {
+        p.pos = p.pos + 1;
+        var item: int = parse_expr(toks, p, 0) || report;
+        list.push(item);
+    };
+    return list;
+};
+
+pro parse_table_ctor(toks[bor]: vec[Token], p[mut, bor]: Parser): int / value::LuaErr = {
+    var _: int = enter_depth(toks, p) || report;
+    var line: int = expect_tok(toks, p, TOK_LBRACE, "expected '{'") || report;
+    var[mut] fields: vec[TableField] = {};
+    while (toks[p.pos].kind != TOK_RBRACE) {
+        var k: int = toks[p.pos].kind;
+        if (k == TOK_LBRACKET) {
+            p.pos = p.pos + 1;
+            var kexpr: int = parse_expr(toks, p, 0) || report;
+            var _c1: int = expect_tok(toks, p, TOK_RBRACKET, "expected ']'") || report;
+            var _c2: int = expect_tok(toks, p, TOK_ASSIGN, "expected '='") || report;
+            var vexpr: int = parse_expr(toks, p, 0) || report;
+            var tf1: TableField = { kind = TFIELD_INDEX, name = "", key_expr = kexpr, val_expr = vexpr };
+            fields.push([mov]tf1);
+        } else if (k == TOK_NAME and toks[p.pos + 1].kind == TOK_ASSIGN) {
+            var fname: str = toks[p.pos].text;
+            p.pos = p.pos + 2;
+            var vexpr: int = parse_expr(toks, p, 0) || report;
+            var tf2: TableField = { kind = TFIELD_NAME, name = fname, key_expr = -1, val_expr = vexpr };
+            fields.push([mov]tf2);
+        } else {
+            var vexpr: int = parse_expr(toks, p, 0) || report;
+            var tf3: TableField = { kind = TFIELD_LIST, name = "", key_expr = -1, val_expr = vexpr };
+            fields.push([mov]tf3);
+        };
+        var sep: int = toks[p.pos].kind;
+        if (sep == TOK_COMMA or sep == TOK_SEMI) {
+            p.pos = p.pos + 1;
+        } else {
+            break;
+        };
+    };
+    var _c3: int = expect_tok(toks, p, TOK_RBRACE, "expected '}' to close table constructor") || report;
+    p.depth = p.depth - 1;
+    var[mut] node: ExprNode = default_expr(EXPR_TABLE, line);
+    node.fields = [mov]fields;
+    return add_expr(p, [mov]node);
+};
+
+pro parse_func_body(toks[bor]: vec[Token], p[mut, bor]: Parser, is_method: bol, line_defined: int): int / value::LuaErr = {
+    var _: int = enter_depth(toks, p) || report;
+    var _lp: int = expect_tok(toks, p, TOK_LPAREN, "expected '(' in function definition") || report;
+    var[mut] params: vec[str] = {};
+    var[mut] is_vararg: bol = false;
+    if (is_method) {
+        params.push("self");
+    };
+    if (toks[p.pos].kind != TOK_RPAREN) {
+        while (true) {
+            if (toks[p.pos].kind == TOK_DOTS) {
+                is_vararg = true;
+                p.pos = p.pos + 1;
+                break;
+            };
+            var pname: str = expect_name(toks, p, "expected parameter name or '...'") || report;
+            params.push(pname);
+            if (toks[p.pos].kind == TOK_COMMA) {
+                p.pos = p.pos + 1;
+            } else {
+                break;
+            };
+        };
+    };
+    var _rp: int = expect_tok(toks, p, TOK_RPAREN, "expected ')' after parameters") || report;
+    var body: int = parse_block(toks, p) || report;
+    var end_line: int = expect_tok(toks, p, TOK_END, "expected 'end' to close function") || report;
+    p.depth = p.depth - 1;
+    var fdef: FuncDef = {
+        params = [mov]params,
+        is_vararg = is_vararg,
+        body_block = body,
+        line_defined = line_defined,
+        last_line_defined = end_line,
+    };
+    return add_func(p, [mov]fdef);
+};
+
+pro parse_call_args(toks[bor]: vec[Token], p[mut, bor]: Parser): vec[int] / value::LuaErr = {
+    var k: int = toks[p.pos].kind;
+    if (k == TOK_LPAREN) {
+        p.pos = p.pos + 1;
+        var[mut] args: vec[int] = {};
+        if (toks[p.pos].kind != TOK_RPAREN) {
+            args = parse_explist(toks, p) || report;
+        };
+        var _rp: int = expect_tok(toks, p, TOK_RPAREN, "expected ')' to close function arguments") || report;
+        return args;
+    } else if (k == TOK_LBRACE) {
+        var tbl: int = parse_table_ctor(toks, p) || report;
+        return { tbl };
+    } else if (k == TOK_STRING) {
+        var line: int = toks[p.pos].line;
+        var[mut] snode: ExprNode = default_expr(EXPR_STRING, line);
+        snode.bytes = toks[p.pos].bytes;
+        p.pos = p.pos + 1;
+        var sid: int = add_expr(p, [mov]snode);
+        return { sid };
+    };
+    report syntax_here(toks, [bor]p, "function arguments expected");
+};
+
+pro parse_suffixed_expr(toks[bor]: vec[Token], p[mut, bor]: Parser): int / value::LuaErr = {
+    var[mut] cur: int = -1;
+    var k: int = toks[p.pos].kind;
+    var line: int = toks[p.pos].line;
+    if (k == TOK_LPAREN) {
+        p.pos = p.pos + 1;
+        var inner: int = parse_expr(toks, p, 0) || report;
+        var _rp: int = expect_tok(toks, p, TOK_RPAREN, "expected ')'") || report;
+        var[mut] pn: ExprNode = default_expr(EXPR_PAREN, line);
+        pn.left = inner;
+        cur = add_expr(p, [mov]pn);
+    } else if (k == TOK_NAME) {
+        var[mut] nn: ExprNode = default_expr(EXPR_NAME, line);
+        nn.text = toks[p.pos].text;
+        p.pos = p.pos + 1;
+        cur = add_expr(p, [mov]nn);
+    } else {
+        report syntax_here(toks, [bor]p, "unexpected symbol");
+    };
+
+    while (true) {
+        var nk: int = toks[p.pos].kind;
+        var nline: int = toks[p.pos].line;
+        if (nk == TOK_DOT) {
+            p.pos = p.pos + 1;
+            var fname: str = expect_name(toks, p, "expected field name after '.'") || report;
+            var[mut] fn_node: ExprNode = default_expr(EXPR_FIELD, nline);
+            fn_node.left = cur;
+            fn_node.text = fname;
+            cur = add_expr(p, [mov]fn_node);
+        } else if (nk == TOK_LBRACKET) {
+            p.pos = p.pos + 1;
+            var idx_expr: int = parse_expr(toks, p, 0) || report;
+            var _rb: int = expect_tok(toks, p, TOK_RBRACKET, "expected ']'") || report;
+            var[mut] in_node: ExprNode = default_expr(EXPR_INDEX, nline);
+            in_node.left = cur;
+            in_node.right = idx_expr;
+            cur = add_expr(p, [mov]in_node);
+        } else if (nk == TOK_COLON) {
+            p.pos = p.pos + 1;
+            var mname: str = expect_name(toks, p, "expected method name after ':'") || report;
+            var args: vec[int] = parse_call_args(toks, p) || report;
+            var[mut] mc: ExprNode = default_expr(EXPR_METHOD_CALL, nline);
+            mc.left = cur;
+            mc.text = mname;
+            mc.args = [mov]args;
+            cur = add_expr(p, [mov]mc);
+        } else if (nk == TOK_LPAREN or nk == TOK_LBRACE or nk == TOK_STRING) {
+            var args: vec[int] = parse_call_args(toks, p) || report;
+            var[mut] cn: ExprNode = default_expr(EXPR_CALL, nline);
+            cn.left = cur;
+            cn.args = [mov]args;
+            cur = add_expr(p, [mov]cn);
+        } else {
+            break;
+        };
+    };
+    return cur;
+};
+
+pro parse_simple_expr(toks[bor]: vec[Token], p[mut, bor]: Parser): int / value::LuaErr = {
+    var k: int = toks[p.pos].kind;
+    var line: int = toks[p.pos].line;
+    if (k == TOK_NIL) {
+        p.pos = p.pos + 1;
+        return add_expr(p, default_expr(EXPR_NIL, line));
+    } else if (k == TOK_TRUE) {
+        p.pos = p.pos + 1;
+        var[mut] n: ExprNode = default_expr(EXPR_BOOL, line);
+        n.bol_val = true;
+        return add_expr(p, [mov]n);
+    } else if (k == TOK_FALSE) {
+        p.pos = p.pos + 1;
+        var[mut] n: ExprNode = default_expr(EXPR_BOOL, line);
+        n.bol_val = false;
+        return add_expr(p, [mov]n);
+    } else if (k == TOK_INT) {
+        var[mut] n: ExprNode = default_expr(EXPR_INT, line);
+        n.int_val = toks[p.pos].int_val;
+        p.pos = p.pos + 1;
+        return add_expr(p, [mov]n);
+    } else if (k == TOK_FLOAT) {
+        var[mut] n: ExprNode = default_expr(EXPR_FLOAT, line);
+        n.flt_val = toks[p.pos].flt_val;
+        p.pos = p.pos + 1;
+        return add_expr(p, [mov]n);
+    } else if (k == TOK_STRING) {
+        var[mut] n: ExprNode = default_expr(EXPR_STRING, line);
+        n.bytes = toks[p.pos].bytes;
+        p.pos = p.pos + 1;
+        return add_expr(p, [mov]n);
+    } else if (k == TOK_DOTS) {
+        p.pos = p.pos + 1;
+        return add_expr(p, default_expr(EXPR_VARARG, line));
+    } else if (k == TOK_LBRACE) {
+        var tid: int = parse_table_ctor(toks, p) || report;
+        return tid;
+    } else if (k == TOK_FUNCTION) {
+        p.pos = p.pos + 1;
+        var fidx: int = parse_func_body(toks, p, false, line) || report;
+        var[mut] n: ExprNode = default_expr(EXPR_FUNC, line);
+        n.func_idx = fidx;
+        return add_expr(p, [mov]n);
+    };
+    var sid: int = parse_suffixed_expr(toks, p) || report;
+    return sid;
+};
+
+pro parse_expr(toks[bor]: vec[Token], p[mut, bor]: Parser, min_prec: int): int / value::LuaErr = {
+    var _: int = enter_depth(toks, p) || report;
+    var[mut] left: int = -1;
+    var k: int = toks[p.pos].kind;
+    if (is_unop(k)) {
+        var line: int = toks[p.pos].line;
+        p.pos = p.pos + 1;
+        var operand: int = parse_expr(toks, p, 11) || report;
+        var[mut] un: ExprNode = default_expr(EXPR_UNARY, line);
+        un.op = k;
+        un.left = operand;
+        left = add_expr(p, [mov]un);
+    } else {
+        left = parse_simple_expr(toks, p) || report;
+    };
+
+    while (true) {
+        var opk: int = toks[p.pos].kind;
+        var lprec: int = binop_left_prec(opk);
+        if (lprec == 0 or lprec <= min_prec) { break; };
+        var line: int = toks[p.pos].line;
+        p.pos = p.pos + 1;
+        var right: int = parse_expr(toks, p, binop_right_prec(opk)) || report;
+        var[mut] bn: ExprNode = default_expr(EXPR_BINARY, line);
+        bn.op = opk;
+        bn.left = left;
+        bn.right = right;
+        left = add_expr(p, [mov]bn);
+    };
+    p.depth = p.depth - 1;
+    return left;
+};
+
+fun is_lvalue(ast[bor]: Ast, expr_id: int): bol = {
+    var k: int = ast.exprs[expr_id].kind;
+    return k == EXPR_NAME or k == EXPR_FIELD or k == EXPR_INDEX;
+};
+
+pro parse_local_attr(toks[bor]: vec[Token], p[mut, bor]: Parser): int / value::LuaErr = {
+    if (toks[p.pos].kind != TOK_LT) { return ATTR_NONE; };
+    p.pos = p.pos + 1;
+    var attr_name: str = expect_name(toks, p, "expected attribute name") || report;
+    var _gt: int = expect_tok(toks, p, TOK_GT, "expected '>' after attribute") || report;
+    if (attr_name == "const") { return ATTR_CONST; };
+    if (attr_name == "close") { return ATTR_CLOSE; };
+    report value::make_err_syntax(p.ast.chunk, toks[p.pos].line, "unknown attribute '" + attr_name + "'", false);
+};
+
+pro parse_stmt(toks[bor]: vec[Token], p[mut, bor]: Parser): int / value::LuaErr = {
+    var _: int = enter_depth(toks, p) || report;
+    var k: int = toks[p.pos].kind;
+    var line: int = toks[p.pos].line;
+    var[mut] out_id: int = -1;
+
+    if (k == TOK_DO) {
+        p.pos = p.pos + 1;
+        var blk: int = parse_block(toks, p) || report;
+        var _e: int = expect_tok(toks, p, TOK_END, "expected 'end' to close 'do'") || report;
+        var[mut] st: StmtNode = default_stmt(STMT_DO, line);
+        st.block_a = blk;
+        out_id = add_stmt(p, [mov]st);
+    } else if (k == TOK_WHILE) {
+        p.pos = p.pos + 1;
+        var cond: int = parse_expr(toks, p, 0) || report;
+        var _d: int = expect_tok(toks, p, TOK_DO, "expected 'do' after while condition") || report;
+        var blk: int = parse_block(toks, p) || report;
+        var _e: int = expect_tok(toks, p, TOK_END, "expected 'end' to close 'while'") || report;
+        var[mut] st: StmtNode = default_stmt(STMT_WHILE, line);
+        st.cond_expr = cond;
+        st.block_a = blk;
+        out_id = add_stmt(p, [mov]st);
+    } else if (k == TOK_REPEAT) {
+        p.pos = p.pos + 1;
+        var blk: int = parse_block(toks, p) || report;
+        var _u: int = expect_tok(toks, p, TOK_UNTIL, "expected 'until' to close 'repeat'") || report;
+        var cond: int = parse_expr(toks, p, 0) || report;
+        var[mut] st: StmtNode = default_stmt(STMT_REPEAT, line);
+        st.cond_expr = cond;
+        st.block_a = blk;
+        out_id = add_stmt(p, [mov]st);
+    } else if (k == TOK_IF) {
+        p.pos = p.pos + 1;
+        var[mut] branches: vec[IfBranch] = {};
+        var cond0: int = parse_expr(toks, p, 0) || report;
+        var _t0: int = expect_tok(toks, p, TOK_THEN, "expected 'then'") || report;
+        var blk0: int = parse_block(toks, p) || report;
+        var br0: IfBranch = { cond_expr = cond0, block_id = blk0, line = line };
+        branches.push([mov]br0);
+        while (toks[p.pos].kind == TOK_ELSEIF) {
+            var eline: int = toks[p.pos].line;
+            p.pos = p.pos + 1;
+            var ec: int = parse_expr(toks, p, 0) || report;
+            var _et: int = expect_tok(toks, p, TOK_THEN, "expected 'then'") || report;
+            var eb: int = parse_block(toks, p) || report;
+            var br_e: IfBranch = { cond_expr = ec, block_id = eb, line = eline };
+            branches.push([mov]br_e);
+        };
+        var[mut] else_blk: int = -1;
+        if (toks[p.pos].kind == TOK_ELSE) {
+            p.pos = p.pos + 1;
+            else_blk = parse_block(toks, p) || report;
+        };
+        var _e: int = expect_tok(toks, p, TOK_END, "expected 'end' to close 'if'") || report;
+        var[mut] st: StmtNode = default_stmt(STMT_IF, line);
+        st.branches = [mov]branches;
+        st.block_b = else_blk;
+        out_id = add_stmt(p, [mov]st);
+    } else if (k == TOK_FOR) {
+        p.pos = p.pos + 1;
+        var first_name: str = expect_name(toks, p, "expected loop variable name") || report;
+        if (toks[p.pos].kind == TOK_ASSIGN) {
+            p.pos = p.pos + 1;
+            var init_e: int = parse_expr(toks, p, 0) || report;
+            var _c1: int = expect_tok(toks, p, TOK_COMMA, "expected ',' in numeric for") || report;
+            var limit_e: int = parse_expr(toks, p, 0) || report;
+            var[mut] exprs: vec[int] = { init_e, limit_e };
+            if (toks[p.pos].kind == TOK_COMMA) {
+                p.pos = p.pos + 1;
+                var step_e: int = parse_expr(toks, p, 0) || report;
+                exprs.push(step_e);
+            };
+            var _d: int = expect_tok(toks, p, TOK_DO, "expected 'do'") || report;
+            var blk: int = parse_block(toks, p) || report;
+            var _e: int = expect_tok(toks, p, TOK_END, "expected 'end'") || report;
+            var[mut] st: StmtNode = default_stmt(STMT_NUM_FOR, line);
+            st.text = first_name;
+            st.exprs = [mov]exprs;
+            st.block_a = blk;
+            out_id = add_stmt(p, [mov]st);
+        } else {
+            var[mut] names: vec[str] = { first_name };
+            while (toks[p.pos].kind == TOK_COMMA) {
+                p.pos = p.pos + 1;
+                var nm: str = expect_name(toks, p, "expected variable name") || report;
+                names.push(nm);
+            };
+            var _in: int = expect_tok(toks, p, TOK_IN, "expected 'in' in generic for") || report;
+            var exprs: vec[int] = parse_explist(toks, p) || report;
+            var _d: int = expect_tok(toks, p, TOK_DO, "expected 'do'") || report;
+            var blk: int = parse_block(toks, p) || report;
+            var _e: int = expect_tok(toks, p, TOK_END, "expected 'end'") || report;
+            var[mut] st: StmtNode = default_stmt(STMT_GEN_FOR, line);
+            st.names = [mov]names;
+            st.exprs = [mov]exprs;
+            st.block_a = blk;
+            out_id = add_stmt(p, [mov]st);
+        };
+    } else if (k == TOK_FUNCTION) {
+        p.pos = p.pos + 1;
+        var base_name: str = expect_name(toks, p, "expected function name") || report;
+        var[mut] names: vec[str] = { base_name };
+        while (toks[p.pos].kind == TOK_DOT) {
+            p.pos = p.pos + 1;
+            var seg: str = expect_name(toks, p, "expected field name") || report;
+            names.push(seg);
+        };
+        var[mut] is_method: bol = false;
+        if (toks[p.pos].kind == TOK_COLON) {
+            p.pos = p.pos + 1;
+            var mname: str = expect_name(toks, p, "expected method name") || report;
+            names.push(mname);
+            is_method = true;
+        };
+        var fidx: int = parse_func_body(toks, p, is_method, line) || report;
+        var[mut] st: StmtNode = default_stmt(STMT_FUNC_DECL, line);
+        st.names = [mov]names;
+        st.func_idx = fidx;
+        st.is_method = is_method;
+        out_id = add_stmt(p, [mov]st);
+    } else if (k == TOK_LOCAL) {
+        p.pos = p.pos + 1;
+        if (toks[p.pos].kind == TOK_FUNCTION) {
+            p.pos = p.pos + 1;
+            var fname: str = expect_name(toks, p, "expected function name") || report;
+            var fidx: int = parse_func_body(toks, p, false, line) || report;
+            var[mut] st: StmtNode = default_stmt(STMT_LOCAL_FUNC, line);
+            st.text = fname;
+            st.func_idx = fidx;
+            out_id = add_stmt(p, [mov]st);
+        } else {
+            var[mut] names: vec[str] = {};
+            var[mut] attrs: vec[int] = {};
+            var[mut] close_cnt: int = 0;
+            while (true) {
+                var nm: str = expect_name(toks, p, "expected local variable name") || report;
+                var attr: int = parse_local_attr(toks, p) || report;
+                if (attr == ATTR_CLOSE) {
+                    close_cnt = close_cnt + 1;
+                    if (close_cnt > 1) {
+                        report value::make_err_syntax(p.ast.chunk, line, "multiple to-be-closed variables in local list", false);
+                    };
+                };
+                names.push(nm);
+                attrs.push(attr);
+                if (toks[p.pos].kind == TOK_COMMA) {
+                    p.pos = p.pos + 1;
+                } else {
+                    break;
+                };
+            };
+            var[mut] exprs: vec[int] = {};
+            if (toks[p.pos].kind == TOK_ASSIGN) {
+                p.pos = p.pos + 1;
+                exprs = parse_explist(toks, p) || report;
+            };
+            var[mut] st: StmtNode = default_stmt(STMT_LOCAL, line);
+            st.names = [mov]names;
+            st.attrs = [mov]attrs;
+            st.exprs = [mov]exprs;
+            out_id = add_stmt(p, [mov]st);
+        };
+    } else if (k == TOK_BREAK) {
+        p.pos = p.pos + 1;
+        out_id = add_stmt(p, default_stmt(STMT_BREAK, line));
+    } else if (k == TOK_GOTO) {
+        p.pos = p.pos + 1;
+        var lbl: str = expect_name(toks, p, "expected label name after 'goto'") || report;
+        var[mut] st: StmtNode = default_stmt(STMT_GOTO, line);
+        st.text = lbl;
+        out_id = add_stmt(p, [mov]st);
+    } else if (k == TOK_DBLCOLON) {
+        p.pos = p.pos + 1;
+        var lbl: str = expect_name(toks, p, "expected label name") || report;
+        var _dc: int = expect_tok(toks, p, TOK_DBLCOLON, "expected '::'") || report;
+        var[mut] st: StmtNode = default_stmt(STMT_LABEL, line);
+        st.text = lbl;
+        out_id = add_stmt(p, [mov]st);
+    } else {
+        // Assignment or function call statement.
+        var first: int = parse_suffixed_expr(toks, p) || report;
+        var fk: int = p.ast.exprs[first].kind;
+        if (fk == EXPR_CALL or fk == EXPR_METHOD_CALL) {
+            var[mut] st: StmtNode = default_stmt(STMT_CALL, line);
+            st.cond_expr = first;
+            out_id = add_stmt(p, [mov]st);
+        } else {
+            if (not is_lvalue([bor]p.ast, first)) {
+                report syntax_here(toks, [bor]p, "syntax error: expected assignment or function call");
+            };
+            var[mut] targets: vec[int] = { first };
+            while (toks[p.pos].kind == TOK_COMMA) {
+                p.pos = p.pos + 1;
+                var nxt: int = parse_suffixed_expr(toks, p) || report;
+                if (not is_lvalue([bor]p.ast, nxt)) {
+                    report syntax_here(toks, [bor]p, "syntax error: invalid assignment target");
+                };
+                targets.push(nxt);
+            };
+            var _eq: int = expect_tok(toks, p, TOK_ASSIGN, "expected '=' in assignment") || report;
+            var rhs: vec[int] = parse_explist(toks, p) || report;
+            var[mut] st: StmtNode = default_stmt(STMT_ASSIGN, line);
+            st.targets = [mov]targets;
+            st.exprs = [mov]rhs;
+            out_id = add_stmt(p, [mov]st);
+        };
+    };
+
+    p.depth = p.depth - 1;
+    return out_id;
+};
+
+pro parse_block(toks[bor]: vec[Token], p[mut, bor]: Parser): int / value::LuaErr = {
+    var[mut] stmts: vec[int] = {};
+    while (not is_block_follow(toks[p.pos].kind)) {
+        if (toks[p.pos].kind == TOK_SEMI) {
+            p.pos = p.pos + 1;
+        } else if (toks[p.pos].kind == TOK_RETURN) {
+            var line: int = toks[p.pos].line;
+            p.pos = p.pos + 1;
+            var[mut] exprs: vec[int] = {};
+            var nk: int = toks[p.pos].kind;
+            if (not is_block_follow(nk) and nk != TOK_SEMI) {
+                exprs = parse_explist(toks, p) || report;
+            };
+            if (toks[p.pos].kind == TOK_SEMI) {
+                p.pos = p.pos + 1;
+            };
+            var[mut] rst: StmtNode = default_stmt(STMT_RETURN, line);
+            rst.exprs = [mov]exprs;
+            stmts.push(add_stmt(p, [mov]rst));
+            break;
+        } else {
+            var sid: int = parse_stmt(toks, p) || report;
+            stmts.push(sid);
+        };
+    };
+    var end_line: int = toks[p.pos].line;
+    var blk: BlockNode = { stmts = [mov]stmts, end_line = end_line };
+    return add_block(p, [mov]blk);
+};
+
+pro[exp] parse_chunk(src[bor]: vec[u8], chunk: str): Ast / value::LuaErr = {
+    var toks: vec[Token] = tokenize(src, chunk) || report;
+    var init_ast: Ast = {
+        chunk = chunk,
+        root_block = -1,
+        exprs = {},
+        stmts = {},
+        blocks = {},
+        funcs = {},
+    };
+    var[mut] p: Parser = {
+        pos = 0,
+        depth = 0,
+        ast = [mov]init_ast,
+    };
+    var root: int = parse_block([bor]toks, [mut, bor]p) || report;
+    if (toks[p.pos].kind != TOK_EOF) {
+        report syntax_here([bor]toks, [bor]p, "unexpected symbol near end of chunk");
+    };
+    p.ast.root_block = root;
+    return p.ast;
+};

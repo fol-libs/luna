@@ -1,0 +1,1115 @@
+// Functional Data arena, Lua <-> Data conversion, canonical binary codec, and RFC 8259 JSON codec.
+
+use std: pkg = {"std"};
+
+con[exp] DATA_NIL: int = 0;
+con[exp] DATA_BOOL: int = 1;
+con[exp] DATA_INT: int = 2;
+con[exp] DATA_FLOAT: int = 3;
+con[exp] DATA_STR: int = 4;
+con[exp] DATA_LIST: int = 5;
+con[exp] DATA_MAP: int = 6;
+
+con DATA_MAX_DEPTH: int = 128;
+
+typ[exp] DataPair: rec = {
+    key: int,
+    val: int,
+};
+
+typ[exp] DataNode: rec = {
+    kind: int,
+    bol_val: bol,
+    int_val: int,
+    flt_val: flt,
+    bytes: vec[u8],
+    items: vec[int],
+    pairs: vec[DataPair],
+};
+
+typ[exp] DataStore: rec = {
+    nodes: vec[DataNode],
+    root: int,
+};
+
+typ[exp] DataErr: rec = {
+    path: str,
+    message: str,
+};
+
+fun[exp] make_data_err(path: str, msg: str): DataErr = {
+    return { path = path, message = msg };
+};
+
+fun[exp] format_data_err(e[bor]: DataErr): str = {
+    if (.len(e.path) == 0) { return e.message; };
+    return e.path + ": " + e.message;
+};
+
+fun[exp] new_data_store(): DataStore = {
+    return { nodes = {}, root = -1 };
+};
+
+fun data_kind_name(k: int): str = {
+    when(k) {
+        case(DATA_NIL) { return "nil"; }
+        case(DATA_BOOL) { return "a boolean"; }
+        case(DATA_INT) { return "a number"; }
+        case(DATA_FLOAT) { return "a number"; }
+        case(DATA_STR) { return "a string"; }
+        case(DATA_LIST) { return "a list"; }
+        case(DATA_MAP) { return "a map"; }
+        * { return "unknown"; }
+    };
+    return "unknown";
+};
+
+pro[exp] data_add_nil(ds[mut, bor]: DataStore): int = {
+    var id: int = .len(ds.nodes);
+    var nd: DataNode = { kind = DATA_NIL, bol_val = false, int_val = 0, flt_val = 0.0, bytes = {}, items = {}, pairs = {} };
+    ds.nodes.push([mov]nd);
+    return id;
+};
+
+pro[exp] data_add_bool(ds[mut, bor]: DataStore, b: bol): int = {
+    var id: int = .len(ds.nodes);
+    var nd: DataNode = { kind = DATA_BOOL, bol_val = b, int_val = 0, flt_val = 0.0, bytes = {}, items = {}, pairs = {} };
+    ds.nodes.push([mov]nd);
+    return id;
+};
+
+pro[exp] data_add_int(ds[mut, bor]: DataStore, n: int): int = {
+    var id: int = .len(ds.nodes);
+    var nd: DataNode = { kind = DATA_INT, bol_val = false, int_val = n, flt_val = 0.0, bytes = {}, items = {}, pairs = {} };
+    ds.nodes.push([mov]nd);
+    return id;
+};
+
+pro[exp] data_add_float(ds[mut, bor]: DataStore, f: flt): int = {
+    var id: int = .len(ds.nodes);
+    var nd: DataNode = { kind = DATA_FLOAT, bol_val = false, int_val = 0, flt_val = value::normalize_nan(f), bytes = {}, items = {}, pairs = {} };
+    ds.nodes.push([mov]nd);
+    return id;
+};
+
+pro[exp] data_add_bytes(ds[mut, bor]: DataStore, b: vec[u8]): int = {
+    var id: int = .len(ds.nodes);
+    var nd: DataNode = { kind = DATA_STR, bol_val = false, int_val = 0, flt_val = 0.0, bytes = [mov]b, items = {}, pairs = {} };
+    ds.nodes.push([mov]nd);
+    return id;
+};
+
+pro[exp] data_add_str(ds[mut, bor]: DataStore, s: str): int = {
+    return data_add_bytes(ds, .str_bytes(s));
+};
+
+pro[exp] data_add_list(ds[mut, bor]: DataStore, items: vec[int]): int = {
+    var id: int = .len(ds.nodes);
+    var nd: DataNode = { kind = DATA_LIST, bol_val = false, int_val = 0, flt_val = 0.0, bytes = {}, items = [mov]items, pairs = {} };
+    ds.nodes.push([mov]nd);
+    return id;
+};
+
+fun data_key_rank(k: int): int = {
+    if (k == DATA_BOOL) { return 0; };
+    if (k == DATA_INT or k == DATA_FLOAT) { return 1; };
+    if (k == DATA_STR) { return 2; };
+    return 99;
+};
+
+fun data_is_valid_key(ds[bor]: DataStore, nid: int): bol = {
+    var k: int = ds.nodes[nid].kind;
+    if (k == DATA_BOOL or k == DATA_INT or k == DATA_STR) { return true; };
+    if (k == DATA_FLOAT) { return not .is_nan(ds.nodes[nid].flt_val); };
+    return false;
+};
+
+// Compare two scalar Data keys in canonical order: bool < number < string.
+fun[exp] data_cmp_keys(ds[bor]: DataStore, a: int, b: int): int = {
+    var ka: int = ds.nodes[a].kind;
+    var kb: int = ds.nodes[b].kind;
+    var ra: int = data_key_rank(ka);
+    var rb: int = data_key_rank(kb);
+    if (ra != rb) {
+        if (ra < rb) { return -1; };
+        return 1;
+    };
+    if (ka == DATA_BOOL) {
+        var ba: bol = ds.nodes[a].bol_val;
+        var bb: bol = ds.nodes[b].bol_val;
+        if (ba == bb) { return 0; };
+        if (not ba) { return -1; };
+        return 1;
+    };
+    if (ka == DATA_INT and kb == DATA_INT) {
+        var ia: int = ds.nodes[a].int_val;
+        var ib: int = ds.nodes[b].int_val;
+        if (ia < ib) { return -1; };
+        if (ia > ib) { return 1; };
+        return 0;
+    };
+    if (ka == DATA_INT and kb == DATA_FLOAT) {
+        return value::cmp_int_float(ds.nodes[a].int_val, ds.nodes[b].flt_val);
+    };
+    if (ka == DATA_FLOAT and kb == DATA_INT) {
+        var c: int = value::cmp_int_float(ds.nodes[b].int_val, ds.nodes[a].flt_val);
+        return 0 - c;
+    };
+    if (ka == DATA_FLOAT and kb == DATA_FLOAT) {
+        var fa: flt = ds.nodes[a].flt_val;
+        var fb: flt = ds.nodes[b].flt_val;
+        if (fa < fb) { return -1; };
+        if (fa > fb) { return 1; };
+        return 0;
+    };
+    if (ka == DATA_STR) {
+        return value::bytes_cmp([bor]ds.nodes[a].bytes, [bor]ds.nodes[b].bytes);
+    };
+    return 0;
+};
+
+// Sort map pairs into canonical key order and reject duplicate or invalid keys.
+pro[exp] data_add_map(ds[mut, bor]: DataStore, pairs_in: vec[DataPair], path: str): int / DataErr = {
+    var n: int = .len(pairs_in);
+    var[mut] pairs: vec[DataPair] = [mov]pairs_in;
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (not data_is_valid_key([bor]ds, pairs[i].key)) {
+            report make_data_err(path, "a map key cannot be " + data_kind_name(ds.nodes[pairs[i].key].kind));
+        };
+        i = i + 1;
+    };
+    // Insertion/merge sort by canonical key order.
+    if (n > 1) {
+        var[mut] aux: vec[DataPair] = {};
+        i = 0;
+        while (i < n) { aux.push(pairs[i]); i = i + 1; };
+        var[mut] width: int = 1;
+        while (width < n) {
+            var[mut] lo: int = 0;
+            while (lo < n) {
+                var mid: int = .min(lo + width, n);
+                var hi: int = .min(lo + width * 2, n);
+                var[mut] l: int = lo;
+                var[mut] r: int = mid;
+                var[mut] dst: int = lo;
+                while (l < mid and r < hi) {
+                    if (data_cmp_keys([bor]ds, pairs[r].key, pairs[l].key) < 0) {
+                        aux[dst] = pairs[r];
+                        r = r + 1;
+                    } else {
+                        aux[dst] = pairs[l];
+                        l = l + 1;
+                    };
+                    dst = dst + 1;
+                };
+                while (l < mid) { aux[dst] = pairs[l]; l = l + 1; dst = dst + 1; };
+                while (r < hi) { aux[dst] = pairs[r]; r = r + 1; dst = dst + 1; };
+                var[mut] cp: int = lo;
+                while (cp < hi) { pairs[cp] = aux[cp]; cp = cp + 1; };
+                lo = lo + width * 2;
+            };
+            width = width * 2;
+        };
+    };
+    i = 1;
+    while (i < n) {
+        if (data_cmp_keys([bor]ds, pairs[i - 1].key, pairs[i].key) == 0) {
+            report make_data_err(path, "a map key appears twice");
+        };
+        i = i + 1;
+    };
+    var id: int = .len(ds.nodes);
+    var nd: DataNode = { kind = DATA_MAP, bol_val = false, int_val = 0, flt_val = 0.0, bytes = {}, items = {}, pairs = [mov]pairs };
+    ds.nodes.push([mov]nd);
+    return id;
+};
+
+// Clone a node subtree from `src` into `dst`, returning the new node id in `dst`.
+pro[exp] data_clone_into(dst[mut, bor]: DataStore, src[bor]: DataStore, nid: int): int = {
+    var k: int = src.nodes[nid].kind;
+    when(k) {
+        case(DATA_NIL) { return data_add_nil(dst); }
+        case(DATA_BOOL) { return data_add_bool(dst, src.nodes[nid].bol_val); }
+        case(DATA_INT) { return data_add_int(dst, src.nodes[nid].int_val); }
+        case(DATA_FLOAT) { return data_add_float(dst, src.nodes[nid].flt_val); }
+        case(DATA_STR) { return data_add_bytes(dst, src.nodes[nid].bytes); }
+        case(DATA_LIST) {
+            var[mut] out_items: vec[int] = {};
+            var n: int = .len(src.nodes[nid].items);
+            var[mut] i: int = 0;
+            while (i < n) {
+                var cid: int = data_clone_into(dst, src, src.nodes[nid].items[i]);
+                out_items.push(cid);
+                i = i + 1;
+            };
+            return data_add_list(dst, [mov]out_items);
+        }
+        case(DATA_MAP) {
+            var[mut] out_pairs: vec[DataPair] = {};
+            var n: int = .len(src.nodes[nid].pairs);
+            var[mut] i: int = 0;
+            while (i < n) {
+                var ck: int = data_clone_into(dst, src, src.nodes[nid].pairs[i].key);
+                var cv: int = data_clone_into(dst, src, src.nodes[nid].pairs[i].val);
+                var dp: DataPair = { key = ck, val = cv };
+                out_pairs.push([mov]dp);
+                i = i + 1;
+            };
+            var id: int = .len(dst.nodes);
+            var nd: DataNode = { kind = DATA_MAP, bol_val = false, int_val = 0, flt_val = 0.0, bytes = {}, items = {}, pairs = [mov]out_pairs };
+            dst.nodes.push([mov]nd);
+            return id;
+        }
+        * { return data_add_nil(dst); }
+    };
+    return data_add_nil(dst);
+};
+
+fun[exp] data_get_field(ds[bor]: DataStore, map_nid: int, key_str: str): int = {
+    if (map_nid < 0 or ds.nodes[map_nid].kind != DATA_MAP) { return -1; };
+    var kb: vec[u8] = .str_bytes(key_str);
+    var n: int = .len(ds.nodes[map_nid].pairs);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var kid: int = ds.nodes[map_nid].pairs[i].key;
+        if (ds.nodes[kid].kind == DATA_STR and value::bytes_eq([bor]ds.nodes[kid].bytes, [bor]kb)) {
+            return ds.nodes[map_nid].pairs[i].val;
+        };
+        i = i + 1;
+    };
+    return -1;
+};
+
+fun[exp] data_as_utf8(ds[bor]: DataStore, nid: int): opt[str] = {
+    if (nid < 0 or ds.nodes[nid].kind != DATA_STR) { return nil; };
+    var n: int = .len(ds.nodes[nid].bytes);
+    if (n == 0) { return ""; };
+    if (.utf8_prefix_len(ds.nodes[nid].bytes) != n) { return nil; };
+    return .str_from_bytes(ds.nodes[nid].bytes);
+};
+
+fun is_lua_ident_bytes(b[bor]: vec[u8]): bol = {
+    var n: int = .len(b);
+    if (n == 0) { return false; };
+    var c0: int = value::u8_to_int(b[0]);
+    if (not ((c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122) or c0 == 95)) { return false; };
+    var[mut] i: int = 1;
+    while (i < n) {
+        var c: int = value::u8_to_int(b[i]);
+        if (not ((c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95)) {
+            return false;
+        };
+        i = i + 1;
+    };
+    return true;
+};
+
+fun[exp] describe_data_key(ds[bor]: DataStore, kid: int): str = {
+    var k: int = ds.nodes[kid].kind;
+    if (k == DATA_STR) {
+        if (is_lua_ident_bytes([bor]ds.nodes[kid].bytes)) {
+            return "." + .str_from_bytes(ds.nodes[kid].bytes);
+        };
+        return "[" + json_quote_str(value::bytes_to_str_lossy([bor]ds.nodes[kid].bytes)) + "]";
+    };
+    if (k == DATA_INT) { return "[" + std::fmt::int_to_str(ds.nodes[kid].int_val) + "]"; };
+    if (k == DATA_FLOAT) { return "[" + value::format_lua_float(ds.nodes[kid].flt_val, true) + "]"; };
+    if (k == DATA_BOOL) {
+        if (ds.nodes[kid].bol_val) { return "[true]"; };
+        return "[false]";
+    };
+    return "[?]";
+};
+
+// Navigate dotted attribute path (e.g. "home.files") inside a DataStore.
+fun[exp] data_nav_attr(ds[bor]: DataStore, root_nid: int, attr_path: str): int / str = {
+    var parts: vec[str] = std::strn::split(attr_path, ".");
+    var[mut] cur: int = root_nid;
+    var[mut] i: int = 0;
+    while (i < .len(parts)) {
+        var seg: str = parts[i];
+        if (.len(seg) == 0) { report "empty segment in --attr path '" + attr_path + "'"; };
+        if (ds.nodes[cur].kind != DATA_MAP) {
+            report "the result has no '" + seg + "'";
+        };
+        var nxt: int = data_get_field(ds, cur, seg);
+        if (nxt < 0) {
+            report "the result has no '" + seg + "'";
+        };
+        cur = nxt;
+        i = i + 1;
+    };
+    return cur;
+};
+
+// Convert a Lua Value into DataStore (cycle-checked, canonical key order, detects 1..=n lists).
+pro from_value_inner(
+    v[bor]: heap::Vm,
+    val_in[bor]: value::Value,
+    ds[mut, bor]: DataStore,
+    path: str,
+    seen[mut, bor]: vec[int],
+    depth: int,
+): int / DataErr = {
+    if (depth > DATA_MAX_DEPTH) {
+        report make_data_err(path, "tables are nested too deeply");
+    };
+    when(val_in) {
+        is(value::Value::Nil) { return data_add_nil(ds); }
+        is(value::Value::Bool(b)) { return data_add_bool(ds, b); }
+        is(value::Value::Int(i)) { return data_add_int(ds, i); }
+        is(value::Value::Float(f)) { return data_add_float(ds, f); }
+        is(value::Value::Str(sid)) { return data_add_bytes(ds, v.strings[sid].bytes); }
+        is(value::Value::Table(tid)) {
+            var[mut] si: int = 0;
+            while (si < .len(seen)) {
+                if (seen[si] == tid) {
+                    report make_data_err(path, "cannot convert a cyclic table");
+                };
+                si = si + 1;
+            };
+            seen.push(tid);
+            var[mut] kfail: bol = false;
+            var[mut] kerr: str = "";
+            var empty_k: vec[value::Value] = {};
+            var keys: vec[value::Value] = heap::table_sorted_keys_functional(v, tid) || on(emsg) {
+                kfail = true;
+                kerr = emsg;
+                empty_k
+            };
+            if (kfail) { report make_data_err(path, kerr); };
+            var nkeys: int = .len(keys);
+            // Check whether keys are exactly 1..=nkeys (list) when nkeys > 0.
+            var[mut] is_list: bol = nkeys > 0;
+            var[mut] ki: int = 0;
+            while (ki < nkeys and is_list) {
+                var kv: value::Value = keys[ki];
+                when([bor]kv) {
+                    is(value::Value::Int(idx)) {
+                        if (idx != ki + 1) { is_list = false; };
+                    }
+                    * { is_list = false; }
+                };
+                ki = ki + 1;
+            };
+            if (is_list) {
+                var[mut] items: vec[int] = {};
+                items.reserve(nkeys);
+                var[mut] i: int = 0;
+                while (i < nkeys) {
+                    var ev: value::Value = heap::table_raw_get(v, tid, keys[i]);
+                    var cpath: str = path + "[" + std::fmt::int_to_str(i + 1) + "]";
+                    var cid: int = from_value_inner(v, [bor]ev, ds, cpath, seen, depth + 1) || on(e) {
+                        var _p: opt[int] = seen.pop();
+                        report e;
+                    };
+                    items.push(cid);
+                    i = i + 1;
+                };
+                var _p: opt[int] = seen.pop();
+                return data_add_list(ds, [mov]items);
+            };
+            var[mut] pairs: vec[DataPair] = {};
+            pairs.reserve(nkeys);
+            var[mut] i: int = 0;
+            while (i < nkeys) {
+                var kv: value::Value = keys[i];
+                var kid: int = from_value_inner(v, [bor]kv, ds, path, seen, depth + 1) || on(e) {
+                    var _p: opt[int] = seen.pop();
+                    report e;
+                };
+                if (not data_is_valid_key([bor]ds, kid)) {
+                    var _p: opt[int] = seen.pop();
+                    report make_data_err(path, "table key cannot be " + data_kind_name(ds.nodes[kid].kind));
+                };
+                var cpath: str = path + describe_data_key([bor]ds, kid);
+                var ev: value::Value = heap::table_raw_get(v, tid, kv);
+                var vid: int = from_value_inner(v, [bor]ev, ds, cpath, seen, depth + 1) || on(e) {
+                    var _p: opt[int] = seen.pop();
+                    report e;
+                };
+                var dp: DataPair = { key = kid, val = vid };
+                pairs.push([mov]dp);
+                i = i + 1;
+            };
+            var _p: opt[int] = seen.pop();
+            var mid: int = data_add_map(ds, [mov]pairs, path) || report;
+            return mid;
+        }
+        * {
+            report make_data_err(path, "cannot convert a " + value::type_name(val_in));
+        }
+    };
+    return data_add_nil(ds);
+};
+
+pro[exp] data_from_value(v[bor]: heap::Vm, val_in[bor]: value::Value): DataStore / DataErr = {
+    var[mut] ds: DataStore = new_data_store();
+    var[mut] seen: vec[int] = {};
+    var root: int = from_value_inner(v, val_in, [mut, bor]ds, "", [mut, bor]seen, 0) || report;
+    ds.root = root;
+    return ds;
+};
+
+// Convert DataStore node into fresh Lua values (refusing nil inside lists).
+pro to_value_inner(v[mut, bor]: heap::Vm, ds[bor]: DataStore, nid: int, path: str, depth: int): value::Value / DataErr = {
+    if (depth > DATA_MAX_DEPTH) {
+        report make_data_err(path, "data is nested too deeply");
+    };
+    var k: int = ds.nodes[nid].kind;
+    when(k) {
+        case(DATA_NIL) { return value::Value::Nil; }
+        case(DATA_BOOL) { return value::Value::Bool(ds.nodes[nid].bol_val); }
+        case(DATA_INT) { return value::Value::Int(ds.nodes[nid].int_val); }
+        case(DATA_FLOAT) { return value::Value::Float(ds.nodes[nid].flt_val); }
+        case(DATA_STR) {
+            var sid: int = heap::intern_bytes(v, ds.nodes[nid].bytes);
+            return value::Value::Str(sid);
+        }
+        case(DATA_LIST) {
+            var n: int = .len(ds.nodes[nid].items);
+            var tid: int = heap::table_new(v, n, 0);
+            var[mut] i: int = 0;
+            while (i < n) {
+                var cid: int = ds.nodes[nid].items[i];
+                if (ds.nodes[cid].kind == DATA_NIL) {
+                    report make_data_err(path + "[" + std::fmt::int_to_str(i + 1) + "]", "a list cannot contain nil");
+                };
+                var cv: value::Value = to_value_inner(v, ds, cid, path + "[" + std::fmt::int_to_str(i + 1) + "]", depth + 1) || report;
+                var _s: int = heap::table_raw_set(v, tid, value::Value::Int(i + 1), cv) || on(e) {
+                    report make_data_err(path, e);
+                };
+                i = i + 1;
+            };
+            return value::Value::Table(tid);
+        }
+        case(DATA_MAP) {
+            var n: int = .len(ds.nodes[nid].pairs);
+            var tid: int = heap::table_new(v, 0, n);
+            var[mut] i: int = 0;
+            while (i < n) {
+                var kid: int = ds.nodes[nid].pairs[i].key;
+                var vid: int = ds.nodes[nid].pairs[i].val;
+                var kv: value::Value = to_value_inner(v, ds, kid, path, depth + 1) || report;
+                var cpath: str = path + describe_data_key(ds, kid);
+                var vv: value::Value = to_value_inner(v, ds, vid, cpath, depth + 1) || report;
+                var _s: int = heap::table_raw_set(v, tid, kv, vv) || on(e) {
+                    report make_data_err(cpath, e);
+                };
+                i = i + 1;
+            };
+            return value::Value::Table(tid);
+        }
+        * { return value::Value::Nil; }
+    };
+    return value::Value::Nil;
+};
+
+pro[exp] data_to_value(v[mut, bor]: heap::Vm, ds[bor]: DataStore, nid: int): value::Value / DataErr = {
+    var rv: value::Value = to_value_inner(v, ds, nid, "", 0) || report;
+    return rv;
+};
+
+// Canonical ASCII encoding matching luna-functional-1 (n/t/f/i..;/d..;/s..:/l..e/m..e).
+pro canon_push_hex16(out[mut, bor]: vec[u8], bits: int): non = {
+    var digits: str = "0123456789abcdef";
+    var[mut] shift: int = 60;
+    while (shift >= 0) {
+        var nib: int = .bit_and(.ushr(bits, shift), 15);
+        out.push(value::to_u8(std::strn::byte_at(digits, nib)));
+        shift = shift - 4;
+    };
+    return;
+};
+
+pro encode_canon_inner(ds[bor]: DataStore, nid: int, out[mut, bor]: vec[u8]): non = {
+    var k: int = ds.nodes[nid].kind;
+    when(k) {
+        case(DATA_NIL) { out.push(value::to_u8(110)); } // 'n'
+        case(DATA_BOOL) {
+            if (ds.nodes[nid].bol_val) { out.push(value::to_u8(116)); } // 't'
+            else { out.push(value::to_u8(102)); }; // 'f'
+        }
+        case(DATA_INT) {
+            out.push(value::to_u8(105)); // 'i'
+            value::bytes_push_str(out, std::fmt::int_to_str(ds.nodes[nid].int_val));
+            out.push(value::to_u8(59)); // ';'
+        }
+        case(DATA_FLOAT) {
+            out.push(value::to_u8(100)); // 'd'
+            var f: flt = value::normalize_nan(ds.nodes[nid].flt_val);
+            canon_push_hex16(out, .flt_bits(f));
+            out.push(value::to_u8(59)); // ';'
+        }
+        case(DATA_STR) {
+            out.push(value::to_u8(115)); // 's'
+            value::bytes_push_str(out, std::fmt::int_to_str(.len(ds.nodes[nid].bytes)));
+            out.push(value::to_u8(58)); // ':'
+            value::bytes_push_vec(out, [bor]ds.nodes[nid].bytes);
+        }
+        case(DATA_LIST) {
+            out.push(value::to_u8(108)); // 'l'
+            var n: int = .len(ds.nodes[nid].items);
+            var[mut] i: int = 0;
+            while (i < n) {
+                encode_canon_inner(ds, ds.nodes[nid].items[i], out);
+                i = i + 1;
+            };
+            out.push(value::to_u8(101)); // 'e'
+        }
+        case(DATA_MAP) {
+            out.push(value::to_u8(109)); // 'm'
+            var n: int = .len(ds.nodes[nid].pairs);
+            var[mut] i: int = 0;
+            while (i < n) {
+                encode_canon_inner(ds, ds.nodes[nid].pairs[i].key, out);
+                encode_canon_inner(ds, ds.nodes[nid].pairs[i].val, out);
+                i = i + 1;
+            };
+            out.push(value::to_u8(101)); // 'e'
+        }
+        * {}
+    };
+    return;
+};
+
+pro[exp] data_canonical(ds[bor]: DataStore, nid: int): vec[u8] = {
+    var[mut] out: vec[u8] = {};
+    encode_canon_inner(ds, nid, [mut, bor]out);
+    return out;
+};
+
+typ CanonCur: rec = {
+    cpos: int,
+};
+
+pro canon_read_until(src[bor]: vec[u8], cur[mut, bor]: CanonCur, end_b: int): str / DataErr = {
+    var start: int = cur.cpos;
+    var n: int = .len(src);
+    var[mut] i: int = start;
+    while (i < n and value::u8_to_int(src[i]) != end_b) {
+        i = i + 1;
+    };
+    if (i >= n) { report make_data_err("", "canonical data ends early"); };
+    cur.cpos = i + 1;
+    var sl: vec[u8] = value::bytes_slice(src, start, i);
+    return value::bytes_to_str_lossy([bor]sl);
+};
+
+fun canon_parse_i64(s: str): opt[int] = {
+    var n: int = .len(s);
+    if (n == 0) { return nil; };
+    var[mut] i: int = 0;
+    var[mut] neg: bol = false;
+    if (std::strn::byte_at(s, 0) == 45) { neg = true; i = 1; };
+    if (i >= n) { return nil; };
+    var[mut] acc: int = 0;
+    while (i < n) {
+        var c: int = std::strn::byte_at(s, i);
+        if (c < 48 or c > 57) { return nil; };
+        var d: int = c - 48;
+        if (neg) {
+            acc = .wrapping_sub(.wrapping_mul(acc, 10), d);
+        } else {
+            acc = .wrapping_add(.wrapping_mul(acc, 10), d);
+        };
+        i = i + 1;
+    };
+    return acc;
+};
+
+fun canon_parse_hex64(s: str): opt[int] = {
+    var n: int = .len(s);
+    if (n == 0 or n > 16) { return nil; };
+    var[mut] acc: int = 0;
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = std::strn::byte_at(s, i);
+        var[mut] d: int = -1;
+        if (c >= 48 and c <= 57) { d = c - 48; }
+        else if (c >= 97 and c <= 102) { d = c - 87; }
+        else if (c >= 65 and c <= 70) { d = c - 55; }
+        else { return nil; };
+        acc = .bit_or(.shl(acc, 4), d);
+        i = i + 1;
+    };
+    return acc;
+};
+
+pro decode_canon_inner(src[bor]: vec[u8], cur[mut, bor]: CanonCur, ds[mut, bor]: DataStore, depth: int): int / DataErr = {
+    if (depth >= DATA_MAX_DEPTH) { report make_data_err("", "canonical data is nested too deeply"); };
+    if (cur.cpos >= .len(src)) { report make_data_err("", "canonical data ends early"); };
+    var tag: int = value::u8_to_int(src[cur.cpos]);
+    cur.cpos = cur.cpos + 1;
+    when(tag) {
+        case(110) { return data_add_nil(ds); } // 'n'
+        case(116) { return data_add_bool(ds, true); } // 't'
+        case(102) { return data_add_bool(ds, false); } // 'f'
+        case(105) {
+            // 'i'
+            var txt: str = canon_read_until(src, cur, 59) || report;
+            var io: opt[int] = canon_parse_i64(txt);
+            when(io) {
+                on(iv) { return data_add_int(ds, iv); }
+                * { report make_data_err("", "bad canonical integer"); }
+            };
+        }
+        case(100) {
+            // 'd'
+            var txt: str = canon_read_until(src, cur, 59) || report;
+            var ho: opt[int] = canon_parse_hex64(txt);
+            when(ho) {
+                on(bits) { return data_add_float(ds, .flt_from_bits(bits)); }
+                * { report make_data_err("", "bad canonical number"); }
+            };
+        }
+        case(115) {
+            // 's'
+            var txt: str = canon_read_until(src, cur, 58) || report;
+            var lo: opt[int] = canon_parse_i64(txt);
+            var[mut] n: int = -1;
+            when(lo) { on(lv) { n = lv; } * {} };
+            if (n < 0 or cur.cpos + n > .len(src)) { report make_data_err("", "canonical data ends early"); };
+            var sl: vec[u8] = value::bytes_slice(src, cur.cpos, cur.cpos + n);
+            cur.cpos = cur.cpos + n;
+            return data_add_bytes(ds, [mov]sl);
+        }
+        case(108) {
+            // 'l'
+            var[mut] items: vec[int] = {};
+            while (cur.cpos < .len(src) and value::u8_to_int(src[cur.cpos]) != 101) {
+                var cid: int = decode_canon_inner(src, cur, ds, depth + 1) || report;
+                items.push(cid);
+            };
+            if (cur.cpos >= .len(src)) { report make_data_err("", "canonical data ends early"); };
+            cur.cpos = cur.cpos + 1;
+            return data_add_list(ds, [mov]items);
+        }
+        case(109) {
+            // 'm'
+            var[mut] pairs: vec[DataPair] = {};
+            while (cur.cpos < .len(src) and value::u8_to_int(src[cur.cpos]) != 101) {
+                var kid: int = decode_canon_inner(src, cur, ds, depth + 1) || report;
+                if (cur.cpos >= .len(src) or value::u8_to_int(src[cur.cpos]) == 101) {
+                    report make_data_err("", "canonical map has a key without a value");
+                };
+                var vid: int = decode_canon_inner(src, cur, ds, depth + 1) || report;
+                var dp: DataPair = { key = kid, val = vid };
+                pairs.push([mov]dp);
+            };
+            if (cur.cpos >= .len(src)) { report make_data_err("", "canonical data ends early"); };
+            cur.cpos = cur.cpos + 1;
+            var mid: int = data_add_map(ds, [mov]pairs, "") || report;
+            return mid;
+        }
+        * { report make_data_err("", "bad canonical tag"); }
+    };
+    report make_data_err("", "bad canonical tag");
+};
+
+pro[exp] data_from_canonical(src[bor]: vec[u8]): DataStore / DataErr = {
+    var[mut] ds: DataStore = new_data_store();
+    var[mut] cur: CanonCur = { cpos = 0 };
+    var root: int = decode_canon_inner(src, [mut, bor]cur, [mut, bor]ds, 0) || report;
+    if (cur.cpos != .len(src)) { report make_data_err("", "trailing bytes after canonical data"); };
+    ds.root = root;
+    return ds;
+};
+
+// RFC 8259 canonical JSON encoder.
+fun[exp] json_quote_str(s: str): str = {
+    var b: vec[u8] = .str_bytes(s);
+    var n: int = .len(b);
+    var[mut] out: vec[u8] = {};
+    out.push(value::to_u8(34));
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = value::u8_to_int(b[i]);
+        if (c == 34) { out.push(92); out.push(34); }
+        else if (c == 92) { out.push(92); out.push(92); }
+        else if (c == 8) { out.push(92); out.push(98); }
+        else if (c == 12) { out.push(92); out.push(102); }
+        else if (c == 10) { out.push(92); out.push(110); }
+        else if (c == 13) { out.push(92); out.push(114); }
+        else if (c == 9) { out.push(92); out.push(116); }
+        else if (c < 32) {
+            var h: str = value::int_to_hex(c, false);
+            var[mut] pad: str = h;
+            while (.len(pad) < 4) { pad = "0" + pad; };
+            var eb: vec[u8] = .str_bytes("\\u" + pad);
+            var[mut] ei: int = 0;
+            while (ei < .len(eb)) { out.push(eb[ei]); ei = ei + 1; };
+        } else {
+            out.push(b[i]);
+        };
+        i = i + 1;
+    };
+    out.push(value::to_u8(34));
+    return .str_from_bytes([mov]out);
+};
+
+fun json_indent(depth: int): str = {
+    var[mut] out: str = "";
+    var[mut] i: int = 0;
+    while (i < depth) { out = out + "  "; i = i + 1; };
+    return out;
+};
+
+pro encode_json_inner(ds[bor]: DataStore, nid: int, pretty: bol, depth: int, path: str, out[mut, bor]: vec[u8]): int / DataErr = {
+    if (depth > DATA_MAX_DEPTH) { report make_data_err(path, "value is nested too deeply"); };
+    var k: int = ds.nodes[nid].kind;
+    when(k) {
+        case(DATA_NIL) { value::bytes_push_str(out, "null"); return 0; }
+        case(DATA_BOOL) {
+            if (ds.nodes[nid].bol_val) { value::bytes_push_str(out, "true"); }
+            else { value::bytes_push_str(out, "false"); };
+            return 0;
+        }
+        case(DATA_INT) {
+            value::bytes_push_str(out, std::fmt::int_to_str(ds.nodes[nid].int_val));
+            return 0;
+        }
+        case(DATA_FLOAT) {
+            var f: flt = ds.nodes[nid].flt_val;
+            if (.is_nan(f) or .is_inf(f)) {
+                report make_data_err(path, "JSON cannot represent a NaN or infinite number");
+            };
+            var fs: str = fmt_float_text(f);
+            value::bytes_push_str(out, fs);
+            return 0;
+        }
+        case(DATA_STR) {
+            var uo: opt[str] = data_as_utf8(ds, nid);
+            var[mut] us: str = "";
+            when(uo) {
+                on(s) { us = s; }
+                * { report make_data_err(path, "JSON cannot represent a string that is not UTF-8"); }
+            };
+            value::bytes_push_str(out, json_quote_str(us));
+            return 0;
+        }
+        case(DATA_LIST) {
+            var n: int = .len(ds.nodes[nid].items);
+            if (n == 0) { value::bytes_push_str(out, "[]"); return 0; };
+            out.push(value::to_u8(91));
+            var[mut] i: int = 0;
+            while (i < n) {
+                if (i > 0) { out.push(value::to_u8(44)); };
+                if (pretty) { value::bytes_push_str(out, "\n" + json_indent(depth + 1)); };
+                var cid: int = ds.nodes[nid].items[i];
+                var _r: int = encode_json_inner(ds, cid, pretty, depth + 1, path + "[" + std::fmt::int_to_str(i + 1) + "]", out) || report;
+                i = i + 1;
+            };
+            if (pretty) { value::bytes_push_str(out, "\n" + json_indent(depth)); };
+            out.push(value::to_u8(93));
+            return 0;
+        }
+        case(DATA_MAP) {
+            var n: int = .len(ds.nodes[nid].pairs);
+            if (n == 0) { value::bytes_push_str(out, "{}"); return 0; };
+            out.push(value::to_u8(123));
+            var[mut] i: int = 0;
+            while (i < n) {
+                if (i > 0) { out.push(value::to_u8(44)); };
+                if (pretty) { value::bytes_push_str(out, "\n" + json_indent(depth + 1)); };
+                var kid: int = ds.nodes[nid].pairs[i].key;
+                var vid: int = ds.nodes[nid].pairs[i].val;
+                if (ds.nodes[kid].kind != DATA_STR) {
+                    report make_data_err(path, "JSON object keys must be strings, not " + data_kind_name(ds.nodes[kid].kind));
+                };
+                var kuo: opt[str] = data_as_utf8(ds, kid);
+                var[mut] kus: str = "";
+                when(kuo) {
+                    on(ks) { kus = ks; }
+                    * { report make_data_err(path, "JSON cannot represent a string that is not UTF-8"); }
+                };
+                value::bytes_push_str(out, json_quote_str(kus));
+                if (pretty) { value::bytes_push_str(out, ": "); } else { out.push(value::to_u8(58)); };
+                var cpath: str = path + describe_data_key(ds, kid);
+                var _r: int = encode_json_inner(ds, vid, pretty, depth + 1, cpath, out) || report;
+                i = i + 1;
+            };
+            if (pretty) { value::bytes_push_str(out, "\n" + json_indent(depth)); };
+            out.push(value::to_u8(125));
+            return 0;
+        }
+        * { return 0; }
+    };
+    return 0;
+};
+
+pro[exp] data_to_json(ds[bor]: DataStore, nid: int, pretty: bol): str / DataErr = {
+    var[mut] out: vec[u8] = {};
+    var _r: int = encode_json_inner(ds, nid, pretty, 0, "", [mut, bor]out) || report;
+    return .str_from_bytes([mov]out);
+};
+
+// RFC 8259 JSON parser.
+typ JsonParser: rec = {
+    pos: int,
+    line: int,
+};
+
+pro json_skip_ws(src[bor]: vec[u8], jp[mut, bor]: JsonParser): non = {
+    var n: int = .len(src);
+    while (jp.pos < n) {
+        var c: int = value::u8_to_int(src[jp.pos]);
+        if (c == 32 or c == 9 or c == 13) { jp.pos = jp.pos + 1; }
+        else if (c == 10) { jp.pos = jp.pos + 1; jp.line = jp.line + 1; }
+        else { break; };
+    };
+    return;
+};
+
+pro json_read_hex4(src[bor]: vec[u8], jp[mut, bor]: JsonParser): int / DataErr = {
+    if (jp.pos + 4 > .len(src)) { report make_data_err("", "incomplete \\u escape in JSON string"); };
+    var[mut] acc: int = 0;
+    var[mut] i: int = 0;
+    while (i < 4) {
+        var d: int = value::hex_digit_val(value::u8_to_int(src[jp.pos + i]));
+        if (d < 0) { report make_data_err("", "invalid hex digit in \\u escape"); };
+        acc = acc * 16 + d;
+        i = i + 1;
+    };
+    jp.pos = jp.pos + 4;
+    return acc;
+};
+
+pro json_push_utf8(out[mut, bor]: vec[u8], cp: int): non = {
+    if (cp < 128) {
+        out.push(value::to_u8(cp));
+    } else if (cp < 2048) {
+        out.push(value::to_u8(.bit_or(192, .ushr(cp, 6))));
+        out.push(value::to_u8(.bit_or(128, .bit_and(cp, 63))));
+    } else if (cp < 65536) {
+        out.push(value::to_u8(.bit_or(224, .ushr(cp, 12))));
+        out.push(value::to_u8(.bit_or(128, .bit_and(.ushr(cp, 6), 63))));
+        out.push(value::to_u8(.bit_or(128, .bit_and(cp, 63))));
+    } else {
+        out.push(value::to_u8(.bit_or(240, .ushr(cp, 18))));
+        out.push(value::to_u8(.bit_or(128, .bit_and(.ushr(cp, 12), 63))));
+        out.push(value::to_u8(.bit_or(128, .bit_and(.ushr(cp, 6), 63))));
+        out.push(value::to_u8(.bit_or(128, .bit_and(cp, 63))));
+    };
+    return;
+};
+
+pro json_parse_string(src[bor]: vec[u8], jp[mut, bor]: JsonParser): vec[u8] / DataErr = {
+    var n: int = .len(src);
+    if (jp.pos >= n or value::u8_to_int(src[jp.pos]) != 34) {
+        report make_data_err("", "expected JSON string");
+    };
+    jp.pos = jp.pos + 1;
+    var[mut] out: vec[u8] = {};
+    while (jp.pos < n) {
+        var c: int = value::u8_to_int(src[jp.pos]);
+        jp.pos = jp.pos + 1;
+        if (c == 34) { return out; };
+        if (c < 32) { report make_data_err("", "unescaped control character in JSON string"); };
+        if (c == 92) {
+            if (jp.pos >= n) { report make_data_err("", "unterminated escape in JSON string"); };
+            var ec: int = value::u8_to_int(src[jp.pos]);
+            jp.pos = jp.pos + 1;
+            when(ec) {
+                case(34) { out.push(value::to_u8(34)); }
+                case(92) { out.push(value::to_u8(92)); }
+                case(47) { out.push(value::to_u8(47)); }
+                case(98) { out.push(value::to_u8(8)); }
+                case(102) { out.push(value::to_u8(12)); }
+                case(110) { out.push(value::to_u8(10)); }
+                case(114) { out.push(value::to_u8(13)); }
+                case(116) { out.push(value::to_u8(9)); }
+                case(117) {
+                    var u1: int = json_read_hex4(src, jp) || report;
+                    if (u1 >= 55296 and u1 <= 56319) {
+                        if (jp.pos + 2 > n or value::u8_to_int(src[jp.pos]) != 92 or value::u8_to_int(src[jp.pos + 1]) != 117) {
+                            report make_data_err("", "unpaired high surrogate in JSON string");
+                        };
+                        jp.pos = jp.pos + 2;
+                        var u2: int = json_read_hex4(src, jp) || report;
+                        if (u2 < 56320 or u2 > 57343) {
+                            report make_data_err("", "invalid low surrogate in JSON string");
+                        };
+                        var cp: int = 65536 + .shl(u1 - 55296, 10) + (u2 - 56320);
+                        json_push_utf8([mut, bor]out, cp);
+                    } else if (u1 >= 56320 and u1 <= 57343) {
+                        report make_data_err("", "unpaired low surrogate in JSON string");
+                    } else {
+                        json_push_utf8([mut, bor]out, u1);
+                    };
+                }
+                * { report make_data_err("", "invalid escape in JSON string"); }
+            };
+        } else {
+            out.push(value::to_u8(c));
+        };
+    };
+    report make_data_err("", "unterminated JSON string");
+};
+
+pro json_parse_value(src[bor]: vec[u8], jp[mut, bor]: JsonParser, ds[mut, bor]: DataStore, depth: int): int / DataErr = {
+    if (depth > DATA_MAX_DEPTH) { report make_data_err("", "JSON nested too deeply"); };
+    json_skip_ws(src, jp);
+    var n: int = .len(src);
+    if (jp.pos >= n) { report make_data_err("", "unexpected end of JSON input"); };
+    var c: int = value::u8_to_int(src[jp.pos]);
+    if (c == 110) {
+        // null
+        if (jp.pos + 4 <= n and value::bytes_to_str_lossy([bor]value::bytes_slice(src, jp.pos, jp.pos + 4)) == "null") {
+            jp.pos = jp.pos + 4;
+            return data_add_nil(ds);
+        };
+        report make_data_err("", "invalid JSON token");
+    };
+    if (c == 116) {
+        if (jp.pos + 4 <= n and value::bytes_to_str_lossy([bor]value::bytes_slice(src, jp.pos, jp.pos + 4)) == "true") {
+            jp.pos = jp.pos + 4;
+            return data_add_bool(ds, true);
+        };
+        report make_data_err("", "invalid JSON token");
+    };
+    if (c == 102) {
+        if (jp.pos + 5 <= n and value::bytes_to_str_lossy([bor]value::bytes_slice(src, jp.pos, jp.pos + 5)) == "false") {
+            jp.pos = jp.pos + 5;
+            return data_add_bool(ds, false);
+        };
+        report make_data_err("", "invalid JSON token");
+    };
+    if (c == 34) {
+        var sb: vec[u8] = json_parse_string(src, jp) || report;
+        return data_add_bytes(ds, [mov]sb);
+    };
+    if (c == 91) {
+        jp.pos = jp.pos + 1;
+        json_skip_ws(src, jp);
+        var[mut] items: vec[int] = {};
+        if (jp.pos < n and value::u8_to_int(src[jp.pos]) == 93) {
+            jp.pos = jp.pos + 1;
+            return data_add_list(ds, [mov]items);
+        };
+        while (true) {
+            var cid: int = json_parse_value(src, jp, ds, depth + 1) || report;
+            items.push(cid);
+            json_skip_ws(src, jp);
+            if (jp.pos >= n) { report make_data_err("", "unterminated JSON array"); };
+            var sep: int = value::u8_to_int(src[jp.pos]);
+            if (sep == 44) {
+                jp.pos = jp.pos + 1;
+            } else {
+                if (sep == 93) { jp.pos = jp.pos + 1; break; };
+                report make_data_err("", "expected ',' or ']' in JSON array");
+            };
+        };
+        return data_add_list(ds, [mov]items);
+    };
+    if (c == 123) {
+        jp.pos = jp.pos + 1;
+        json_skip_ws(src, jp);
+        var[mut] pairs: vec[DataPair] = {};
+        if (jp.pos < n and value::u8_to_int(src[jp.pos]) == 125) {
+            jp.pos = jp.pos + 1;
+            var mid0: int = data_add_map(ds, [mov]pairs, "") || report;
+            return mid0;
+        };
+        while (true) {
+            json_skip_ws(src, jp);
+            var kb: vec[u8] = json_parse_string(src, jp) || report;
+            var kid: int = data_add_bytes(ds, [mov]kb);
+            json_skip_ws(src, jp);
+            if (jp.pos >= n or value::u8_to_int(src[jp.pos]) != 58) {
+                report make_data_err("", "expected ':' after JSON object key");
+            };
+            jp.pos = jp.pos + 1;
+            var vid: int = json_parse_value(src, jp, ds, depth + 1) || report;
+            var dp: DataPair = { key = kid, val = vid };
+            pairs.push([mov]dp);
+            json_skip_ws(src, jp);
+            if (jp.pos >= n) { report make_data_err("", "unterminated JSON object"); };
+            var sep: int = value::u8_to_int(src[jp.pos]);
+            if (sep == 44) {
+                jp.pos = jp.pos + 1;
+            } else {
+                if (sep == 125) { jp.pos = jp.pos + 1; break; };
+                report make_data_err("", "expected ',' or '}' in JSON object");
+            };
+        };
+        var mid: int = data_add_map(ds, [mov]pairs, "") || report;
+        return mid;
+    };
+    if (c == 45 or (c >= 48 and c <= 57)) {
+        var start: int = jp.pos;
+        if (c == 45) { jp.pos = jp.pos + 1; };
+        if (jp.pos >= n) { report make_data_err("", "invalid JSON number"); };
+        var d0: int = value::u8_to_int(src[jp.pos]);
+        if (d0 == 48) {
+            jp.pos = jp.pos + 1;
+            if (jp.pos < n and value::u8_to_int(src[jp.pos]) >= 48 and value::u8_to_int(src[jp.pos]) <= 57) {
+                report make_data_err("", "leading zero in JSON number");
+            };
+        } else if (d0 >= 49 and d0 <= 57) {
+            while (jp.pos < n and value::u8_to_int(src[jp.pos]) >= 48 and value::u8_to_int(src[jp.pos]) <= 57) {
+                jp.pos = jp.pos + 1;
+            };
+        } else {
+            report make_data_err("", "invalid JSON number");
+        };
+        var[mut] is_flt: bol = false;
+        if (jp.pos < n and value::u8_to_int(src[jp.pos]) == 46) {
+            is_flt = true;
+            jp.pos = jp.pos + 1;
+            if (jp.pos >= n or value::u8_to_int(src[jp.pos]) < 48 or value::u8_to_int(src[jp.pos]) > 57) {
+                report make_data_err("", "expected digit after decimal point in JSON number");
+            };
+            while (jp.pos < n and value::u8_to_int(src[jp.pos]) >= 48 and value::u8_to_int(src[jp.pos]) <= 57) {
+                jp.pos = jp.pos + 1;
+            };
+        };
+        if (jp.pos < n and (value::u8_to_int(src[jp.pos]) == 101 or value::u8_to_int(src[jp.pos]) == 69)) {
+            is_flt = true;
+            jp.pos = jp.pos + 1;
+            if (jp.pos < n and (value::u8_to_int(src[jp.pos]) == 43 or value::u8_to_int(src[jp.pos]) == 45)) {
+                jp.pos = jp.pos + 1;
+            };
+            if (jp.pos >= n or value::u8_to_int(src[jp.pos]) < 48 or value::u8_to_int(src[jp.pos]) > 57) {
+                report make_data_err("", "expected digit in JSON exponent");
+            };
+            while (jp.pos < n and value::u8_to_int(src[jp.pos]) >= 48 and value::u8_to_int(src[jp.pos]) <= 57) {
+                jp.pos = jp.pos + 1;
+            };
+        };
+        var nslice: vec[u8] = value::bytes_slice(src, start, jp.pos);
+        var parsed: opt[value::Value] = value::parse_lua_number([bor]nslice);
+        when(parsed) {
+            on(nv) {
+                var _ok: int = 0;
+                when([bor]nv) {
+                    is(value::Value::Int(iv)) {
+                        if (is_flt) { return data_add_float(ds, .int_to_flt(iv)); };
+                        return data_add_int(ds, iv);
+                    }
+                    is(value::Value::Float(fv)) {
+                        if (.is_nan(fv) or .is_inf(fv)) { report make_data_err("", "JSON number out of range"); };
+                        return data_add_float(ds, fv);
+                    }
+                    * { report make_data_err("", "invalid JSON number"); }
+                };
+                report make_data_err("", "invalid JSON number");
+            }
+            * { report make_data_err("", "invalid JSON number"); }
+        };
+        report make_data_err("", "invalid JSON number");
+    };
+    report make_data_err("", "unexpected character in JSON");
+};
+
+pro[exp] data_from_json(text: str): DataStore / DataErr = {
+    var src: vec[u8] = .str_bytes(text);
+    var[mut] jp: JsonParser = { pos = 0, line = 1 };
+    var[mut] ds: DataStore = new_data_store();
+    var root: int = json_parse_value([bor]src, [mut, bor]jp, [mut, bor]ds, 0) || report;
+    json_skip_ws([bor]src, [mut, bor]jp);
+    if (jp.pos != .len(src)) { report make_data_err("", "trailing characters after JSON value"); };
+    ds.root = root;
+    return ds;
+};

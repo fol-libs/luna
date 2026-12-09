@@ -1,0 +1,438 @@
+// Lua 5.4 numeric arithmetic, exact int/float comparison, parsing, and formatting.
+
+con[exp] INT_MAX: int = 9223372036854775807;
+con[exp] MAX_STRING_LEN: int = 1073741824;
+
+fun[exp] int_min(): int = {
+    return 0 - INT_MAX - 1;
+};
+
+fun[exp] pos_inf(): flt = {
+    return .flt_from_bits(9218868437227405312);
+};
+
+fun[exp] neg_inf(): flt = {
+    return .flt_from_bits(0 - 4503599627370496);
+};
+
+fun[exp] canonical_nan(): flt = {
+    return .flt_from_bits(9221120237041090560);
+};
+
+fun[exp] normalize_nan(f: flt): flt = {
+    if (.is_nan(f)) { return canonical_nan(); };
+    return f;
+};
+
+// Exact float-to-int conversion matching Lua 5.4 bounds [-2^63, 2^63).
+fun[exp] flt_to_exact_int(f: flt): opt[int] = {
+    if (.is_nan(f) or .is_inf(f)) { return nil; };
+    if (f < -9223372036854775808.0 or f >= 9223372036854775808.0) { return nil; };
+    if (.flt_floor_f(f) != f) { return nil; };
+    if (f == -9223372036854775808.0) { return int_min(); };
+    return .flt_to_int(f);
+};
+
+// Exact comparison of i64 vs f64: returns -1 (<), 0 (==), 1 (>), -2 (NaN/unordered).
+fun[exp] cmp_int_float(i: int, f: flt): int = {
+    if (.is_nan(f)) { return 0 - 2; };
+    if (f >= 9223372036854775808.0) { return 0 - 1; };
+    if (f < -9223372036854775808.0) { return 1; };
+    var integral: flt = .flt_trunc_f(f);
+    var[mut] trunc_i: int = 0;
+    if (integral == -9223372036854775808.0) {
+        trunc_i = int_min();
+    } else {
+        trunc_i = .flt_to_int(integral);
+    };
+    if (i < trunc_i) { return 0 - 1; };
+    if (i > trunc_i) { return 1; };
+    if (f > integral) { return 0 - 1; };
+    if (f < integral) { return 1; };
+    return 0;
+};
+
+// Lua 5.4 integer floor division (//).
+fun[exp] int_floor_div(a: int, b: int): int / str = {
+    if (b == 0) { report "attempt to divide by zero"; };
+    if (b == 0 - 1) { return .wrapping_sub(0, a); };
+    var d: int = a / b;
+    var r: int = a % b;
+    if (r != 0 and .bit_xor(r, b) < 0) {
+        return .wrapping_sub(d, 1);
+    };
+    return d;
+};
+
+// Lua 5.4 integer floor modulo (%).
+fun[exp] int_floor_mod(a: int, b: int): int / str = {
+    if (b == 0) { report "attempt to perform 'n%0'"; };
+    if (b == 0 - 1) { return 0; };
+    var r: int = a % b;
+    if (r != 0 and .bit_xor(r, b) < 0) {
+        return r + b;
+    };
+    return r;
+};
+
+// Lua 5.4 float floor modulo (%).
+fun[exp] flt_floor_mod(a: flt, b: flt): flt = {
+    var[mut] m: flt = .flt_rem(a, b);
+    if ((m > 0.0 and b < 0.0) or (m < 0.0 and b > 0.0)) {
+        m = m + b;
+    };
+    return m;
+};
+
+// Lua 5.4 bitwise shift left (handles negative counts and >=64 cleanly).
+fun[exp] int_shl(a: int, b: int): int = {
+    if (b < 0) {
+        if (b <= 0 - 64) { return 0; };
+        return .ushr(a, 0 - b);
+    };
+    if (b >= 64) { return 0; };
+    return .shl(a, b);
+};
+
+// Lua 5.4 logical bitwise shift right (handles negative counts and >=64 cleanly).
+fun[exp] int_shr(a: int, b: int): int = {
+    if (b < 0) {
+        if (b <= 0 - 64) { return 0; };
+        return .shl(a, 0 - b);
+    };
+    if (b >= 64) { return 0; };
+    return .ushr(a, b);
+};
+
+// Unsigned 64-bit multiply-by-10 check for decimal integer parsing.
+fun[exp] try_parse_dec_int(b[bor]: vec[u8], start: int, end_ex: int, neg: bol): opt[int] = {
+    if (start >= end_ex) { return nil; };
+    var[mut] i: int = start;
+    var[mut] acc: int = 0;
+    while (i < end_ex) {
+        var d: int = u8_to_int(b[i]) - 48;
+        if (d < 0 or d > 9) { return nil; };
+        // Track unsigned magnitude via i64 with overflow check against 2^63.
+        if (acc > 922337203685477580) { return nil; };
+        if (acc == 922337203685477580) {
+            if (neg) {
+                if (d > 8) { return nil; };
+                if (d == 8 and i + 1 == end_ex) { return int_min(); };
+                if (d == 8) { return nil; };
+            } else {
+                if (d > 7) { return nil; };
+            };
+        };
+        acc = acc * 10 + d;
+        i = i + 1;
+    };
+    if (neg) { return 0 - acc; };
+    return acc;
+};
+
+// Parse hexadecimal integer (Lua 5.4 wraps mod 2^64 like strtoull).
+fun[exp] try_parse_hex_int(b[bor]: vec[u8], start: int, end_ex: int, neg: bol): opt[int] = {
+    if (start >= end_ex) { return nil; };
+    var[mut] i: int = start;
+    var[mut] acc: int = 0;
+    while (i < end_ex) {
+        var d: int = hex_digit_val(.widen(b[i]));
+        if (d < 0) { return nil; };
+        acc = .wrapping_add(.shl(acc, 4), d);
+        i = i + 1;
+    };
+    if (neg) { return .wrapping_sub(0, acc); };
+    return acc;
+};
+
+// Parse hexadecimal float literal: 0x[digits][.digits][p[+-]digits]
+fun[exp] try_parse_hex_float(b[bor]: vec[u8], start: int, end_ex: int, neg: bol): opt[flt] = {
+    var[mut] i: int = start;
+    var[mut] val: flt = 0.0;
+    var[mut] has_digits: bol = false;
+    while (i < end_ex) {
+        var d: int = hex_digit_val(.widen(b[i]));
+        if (d < 0) { break; };
+        has_digits = true;
+        val = val * 16.0 + .int_to_flt(d);
+        i = i + 1;
+    };
+    var[mut] frac_exp: int = 0;
+    if (i < end_ex and u8_to_int(b[i]) == 46) {
+        i = i + 1;
+        while (i < end_ex) {
+            var d: int = hex_digit_val(.widen(b[i]));
+            if (d < 0) { break; };
+            has_digits = true;
+            if (frac_exp > 0 - 1100) {
+                val = val * 16.0 + .int_to_flt(d);
+                frac_exp = frac_exp - 4;
+            };
+            i = i + 1;
+        };
+    };
+    if (not has_digits) { return nil; };
+    var[mut] exp2: int = 0;
+    if (i < end_ex and (u8_to_int(b[i]) == 112 or u8_to_int(b[i]) == 80)) {
+        i = i + 1;
+        var[mut] exp_neg: bol = false;
+        if (i < end_ex) {
+            var sc: int = .widen(b[i]);
+            if (sc == 45) { exp_neg = true; i = i + 1; }
+            else if (sc == 43) { i = i + 1; };
+        };
+        var[mut] has_exp: bol = false;
+        while (i < end_ex) {
+            var d: int = u8_to_int(b[i]) - 48;
+            if (d < 0 or d > 9) { break; };
+            has_exp = true;
+            if (exp2 < 1000000) {
+                exp2 = exp2 * 10 + d;
+            };
+            i = i + 1;
+        };
+        if (not has_exp) { return nil; };
+        if (exp_neg) { exp2 = 0 - exp2; };
+    };
+    if (i != end_ex) { return nil; };
+    var total_exp: int = exp2 + frac_exp;
+    if (val != 0.0) {
+        if (total_exp > 2048) {
+            val = pos_inf();
+        } else if (total_exp < 0 - 2048) {
+            val = 0.0;
+        } else {
+            // Apply binary exponent in bounded chunks.
+            var[mut] rem: int = total_exp;
+            while (rem > 512) {
+                val = val * (2.0 ^ 512.0);
+                rem = rem - 512;
+            };
+            while (rem < 0 - 512) {
+                val = val * (2.0 ^ -512.0);
+                rem = rem + 512;
+            };
+            val = val * (2.0 ^ .int_to_flt(rem));
+        };
+    };
+    if (neg) { val = flt_neg(val); };
+    return val;
+};
+
+// Parse a decimal float string (already trimmed and validated to contain no hex/inf/nan).
+fun[exp] try_parse_dec_float(b[bor]: vec[u8], start: int, end_ex: int, neg: bol): opt[flt] = {
+    var[mut] i: int = start;
+    var[mut] has_digits: bol = false;
+    while (i < end_ex and is_ascii_digit(.widen(b[i]))) {
+        has_digits = true;
+        i = i + 1;
+    };
+    if (i < end_ex and u8_to_int(b[i]) == 46) {
+        i = i + 1;
+        while (i < end_ex and is_ascii_digit(.widen(b[i]))) {
+            has_digits = true;
+            i = i + 1;
+        };
+    };
+    if (not has_digits) { return nil; };
+    if (i < end_ex and (u8_to_int(b[i]) == 101 or u8_to_int(b[i]) == 69)) {
+        i = i + 1;
+        if (i < end_ex and (u8_to_int(b[i]) == 43 or u8_to_int(b[i]) == 45)) {
+            i = i + 1;
+        };
+        var[mut] has_exp: bol = false;
+        while (i < end_ex and is_ascii_digit(.widen(b[i]))) {
+            has_exp = true;
+            i = i + 1;
+        };
+        if (not has_exp) { return nil; };
+    };
+    if (i != end_ex) { return nil; };
+    var slice: vec[u8] = bytes_slice(b, start, end_ex);
+    var text: str = .str_from_bytes(slice);
+    var parsed: flt = .parse_flt(text, canonical_nan());
+    if (.is_nan(parsed)) { return nil; };
+    if (neg) { return flt_neg(parsed); };
+    return parsed;
+};
+
+// Parse a Lua 5.4 number from raw bytes (integer when exact/hex-int, float otherwise).
+fun[exp] parse_lua_number(b[bor]: vec[u8]): opt[Value] = {
+    var n: int = .len(b);
+    var[mut] lo: int = 0;
+    var[mut] hi: int = n;
+    while (lo < hi and is_ascii_space(.widen(b[lo]))) { lo = lo + 1; };
+    while (hi > lo and is_ascii_space(.widen(b[hi - 1]))) { hi = hi - 1; };
+    if (lo >= hi) { return nil; };
+
+    var[mut] neg: bol = false;
+    var first: int = .widen(b[lo]);
+    if (first == 45) { neg = true; lo = lo + 1; }
+    else if (first == 43) { lo = lo + 1; };
+    if (lo >= hi) { return nil; };
+
+    // Hex prefix 0x / 0X
+    if (lo + 2 <= hi and u8_to_int(b[lo]) == 48 and (u8_to_int(b[lo + 1]) == 120 or u8_to_int(b[lo + 1]) == 88)) {
+        var hstart: int = lo + 2;
+        var[mut] is_hex_flt: bol = false;
+        var[mut] j: int = hstart;
+        while (j < hi) {
+            var c: int = .widen(b[j]);
+            if (c == 46 or c == 112 or c == 80) { is_hex_flt = true; break; };
+            j = j + 1;
+        };
+        if (is_hex_flt) {
+            var hf: opt[flt] = try_parse_hex_float(b, hstart, hi, neg);
+            when(hf) {
+                on(v) { return Value::Float(v); }
+                * { return nil; }
+            };
+        };
+        var hi_val: opt[int] = try_parse_hex_int(b, hstart, hi, neg);
+        when(hi_val) {
+            on(v) { return Value::Int(v); }
+            * { return nil; }
+        };
+    };
+
+    // Decimal: integer if no '.'/'e'/'E' and fits in i64, otherwise float.
+    var[mut] has_flt_mark: bol = false;
+    var[mut] j: int = lo;
+    while (j < hi) {
+        var c: int = .widen(b[j]);
+        if (c == 46 or c == 101 or c == 69) { has_flt_mark = true; break; };
+        j = j + 1;
+    };
+    if (not has_flt_mark) {
+        var di: opt[int] = try_parse_dec_int(b, lo, hi, neg);
+        when(di) {
+            on(v) { return Value::Int(v); }
+            * {}
+        };
+    };
+    var df: opt[flt] = try_parse_dec_float(b, lo, hi, neg);
+    when(df) {
+        on(v) { return Value::Float(v); }
+        * { return nil; }
+    };
+};
+
+// Parse integer in explicit base 2..=36 for tonumber(s, base).
+fun[exp] parse_lua_int_base(b[bor]: vec[u8], base: int): opt[int] = {
+    if (base < 2 or base > 36) { return nil; };
+    var n: int = .len(b);
+    var[mut] lo: int = 0;
+    var[mut] hi: int = n;
+    while (lo < hi and is_ascii_space(.widen(b[lo]))) { lo = lo + 1; };
+    while (hi > lo and is_ascii_space(.widen(b[hi - 1]))) { hi = hi - 1; };
+    if (lo >= hi) { return nil; };
+
+    var[mut] neg: bol = false;
+    var first: int = .widen(b[lo]);
+    if (first == 45) { neg = true; lo = lo + 1; }
+    else if (first == 43) { lo = lo + 1; };
+    if (lo >= hi) { return nil; };
+
+    var[mut] acc: int = 0;
+    var[mut] i: int = lo;
+    while (i < hi) {
+        var d: int = base36_digit_val(.widen(b[i]));
+        if (d < 0 or d >= base) { return nil; };
+        acc = .wrapping_add(.wrapping_mul(acc, base), d);
+        i = i + 1;
+    };
+    if (neg) { return .wrapping_sub(0, acc); };
+    return acc;
+};
+
+fun flt_pow10_pos(e_in: int): flt = {
+    var[mut] e: int = e_in;
+    var[mut] base: flt = 10.0;
+    var[mut] res: flt = 1.0;
+    while (e > 0) {
+        if (e % 2 == 1) { res = res * base; };
+        e = e / 2;
+        if (e > 0) { base = base * base; };
+    };
+    return res;
+};
+
+fun flt_strip_trailing_zeros(s: str): str = {
+    var dot: int = std::strn::find(s, ".");
+    if (dot < 0) { return s; };
+    var[mut] end_i: int = .len(s);
+    while (end_i > dot + 1 and std::strn::byte_at(s, end_i - 1) == 48) {
+        end_i = end_i - 1;
+    };
+    if (end_i == dot + 1) {
+        end_i = dot;
+    };
+    return std::strn::sub(s, 0, end_i);
+};
+
+// Format float in Lua 5.4 PUC-Rio %.14g style (appending .0 for integral floats).
+fun[exp] format_lua_float(f: flt, canon_nan: bol): str = {
+    if (.is_nan(f)) {
+        if (canon_nan) { return "nan"; };
+        if (.flt_bits(f) < 0) { return "-nan"; };
+        return "nan";
+    };
+    if (.is_inf(f)) {
+        if (f < 0.0) { return "-inf"; };
+        return "inf";
+    };
+    var neg: bol = .ushr(.flt_bits(f), 63) != 0;
+    var[mut] sign: str = "";
+    if (neg) { sign = "-"; };
+    if (f == 0.0) {
+        return sign + "0.0";
+    };
+    var af: flt = .flt_abs(f);
+    var[mut] exp: int = .flt_to_int(.flt_floor_f(.log10(af)));
+    var[mut] m: flt = af;
+    if (exp > 0) {
+        if (exp > 308) {
+            m = (af / .parse_flt("1e308", 1.0)) / .parse_flt("1e" + std::fmt::int_to_str(exp - 308), 1.0);
+        } else {
+            m = af / .parse_flt("1e" + std::fmt::int_to_str(exp), 1.0);
+        };
+    } else if (exp < 0) {
+        var pe: int = 0 - exp;
+        if (pe > 308) {
+            m = (af * .parse_flt("1e308", 1.0)) * .parse_flt("1e" + std::fmt::int_to_str(pe - 308), 1.0);
+        } else {
+            m = af * .parse_flt("1e" + std::fmt::int_to_str(pe), 1.0);
+        };
+    };
+    while (m >= 10.0) { m = m / 10.0; exp = exp + 1; };
+    while (m < 1.0) { m = m * 10.0; exp = exp - 1; };
+
+    if (exp < -4 or exp >= 14) {
+        var[mut] ms: str = std::fmt::float_to_str(m, 13);
+        if (.len(ms) >= 2 and std::strn::byte_at(ms, 0) == 49 and std::strn::byte_at(ms, 1) == 48) {
+            exp = exp + 1;
+            ms = "1";
+        } else {
+            ms = flt_strip_trailing_zeros(ms);
+        };
+        var[mut] esign: str = "+";
+        var[mut] eabs: int = exp;
+        if (eabs < 0) { esign = "-"; eabs = 0 - eabs; };
+        var[mut] estr: str = std::fmt::int_to_str(eabs);
+        if (.len(estr) < 2) { estr = "0" + estr; };
+        return sign + ms + "e" + esign + estr;
+    };
+
+    var fprec: int = 13 - exp;
+    var[mut] s: str = flt_strip_trailing_zeros(std::fmt::float_to_str(af, fprec));
+    if (std::strn::find(s, ".") < 0) {
+        if (.len(s) >= 15) {
+            // Rounded up from 9.999...e13 to 1e+14.
+            var[mut] esign2: str = "+";
+            var estr2: str = std::fmt::int_to_str(.len(s) - 1);
+            return sign + std::strn::sub(s, 0, 1) + "e" + esign2 + estr2;
+        };
+        return sign + s + ".0";
+    };
+    return sign + s;
+};

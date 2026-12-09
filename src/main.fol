@@ -1,0 +1,12 @@
+use std: pkg = {"std"};
+
+pro[] main(): int = {
+    var count: int = std::os::arg_count();
+    var[mut] args: vec[str] = {};
+    var[mut] i: int = 0;
+    while (i < count) {
+        args.push(std::os::arg(i));
+        i = i + 1;
+    };
+    return app::run_cli([bor]args);
+};

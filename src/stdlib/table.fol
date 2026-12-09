@@ -1,0 +1,602 @@
+// Lua 5.4 table standard library plus luna's freeze/isfrozen/clear/interceptall extensions.
+
+con TBL_CONCAT: int = 1;
+con TBL_INSERT: int = 2;
+con TBL_MOVE: int = 3;
+con TBL_PACK: int = 4;
+con TBL_REMOVE: int = 5;
+con TBL_SORT: int = 6;
+con TBL_UNPACK: int = 7;
+con TBL_FREEZE: int = 8;
+con TBL_ISFROZEN: int = 9;
+con TBL_CLEAR: int = 10;
+con TBL_INTERCEPTALL: int = 11;
+
+con MAX_SORT_LEN: int = 2147483647;
+
+pro[exp] load_table(v[mut, bor]: heap::Vm): non = {
+    var tt: int = heap::table_new(v, 0, 16);
+    heap::register_native(v, tt, "concat", NK_TABLE, TBL_CONCAT);
+    heap::register_native(v, tt, "insert", NK_TABLE, TBL_INSERT);
+    heap::register_native(v, tt, "move", NK_TABLE, TBL_MOVE);
+    heap::register_native(v, tt, "pack", NK_TABLE, TBL_PACK);
+    heap::register_native(v, tt, "remove", NK_TABLE, TBL_REMOVE);
+    heap::register_native(v, tt, "sort", NK_TABLE, TBL_SORT);
+    heap::register_native(v, tt, "unpack", NK_TABLE, TBL_UNPACK);
+    heap::register_native(v, tt, "freeze", NK_TABLE, TBL_FREEZE);
+    heap::register_native(v, tt, "isfrozen", NK_TABLE, TBL_ISFROZEN);
+    heap::register_native(v, tt, "clear", NK_TABLE, TBL_CLEAR);
+    heap::register_native(v, tt, "interceptall", NK_TABLE, TBL_INTERCEPTALL);
+    heap::set_global_str(v, "table", value::Value::Table(tt));
+    return;
+};
+
+// Native merge sort on a snapshot vector using Lua's `<` comparator.
+pro sort_values_default(v[bor]: heap::Vm, items[mut, bor]: vec[value::Value]): int / str = {
+    var n: int = .len(items);
+    if (n <= 1) { return 0; };
+    var[mut] aux: vec[value::Value] = {};
+    aux.reserve(n);
+    var[mut] i: int = 0;
+    while (i < n) { aux.push(value::Value::Nil); i = i + 1; };
+    var[mut] width: int = 1;
+    while (width < n) {
+        var[mut] lo: int = 0;
+        while (lo < n) {
+            var mid: int = .min(lo + width, n);
+            var hi: int = .min(lo + width * 2, n);
+            var[mut] l: int = lo;
+            var[mut] r: int = mid;
+            var[mut] dst: int = lo;
+            while (l < mid and r < hi) {
+                var mo: vm::MetaOutcome = vm::meta_lt(v, items[r], items[l]) || report;
+                var[mut] right_less: bol = false;
+                when([bor]mo) {
+                    is(vm::MetaOutcome::DoneBool(b)) { right_less = b; }
+                    * { report "__LUNA_SORT_META__"; }
+                };
+                if (right_less) {
+                    aux[dst] = items[r];
+                    r = r + 1;
+                } else {
+                    aux[dst] = items[l];
+                    l = l + 1;
+                };
+                dst = dst + 1;
+            };
+            while (l < mid) { aux[dst] = items[l]; l = l + 1; dst = dst + 1; };
+            while (r < hi) { aux[dst] = items[r]; r = r + 1; dst = dst + 1; };
+            var[mut] cp: int = lo;
+            while (cp < hi) { items[cp] = aux[cp]; cp = cp + 1; };
+            lo = lo + width * 2;
+        };
+        width = width * 2;
+    };
+    return 0;
+};
+
+// Stackless merge-sort continuation driver for table.sort(t, comp).
+// Frame fields:
+//   cont_a = table_id
+//   cont_b = n (number of elements)
+//   cont_c = state (0 = init, 1 = waiting for comp result)
+//   cont_val = comp function
+//   cont_list = current array [0..n) followed by aux [n..2*n)
+//   cont_ints = [width, lo, mid, hi, l, r, dst]
+pro resume_sort_cont(v[mut, bor]: heap::Vm, tid: int, native_id: int, ret_dest: int, exp_ret: int): vm::NativeOutcome = {
+    var top_i: int = .len(v.threads[tid].frames) - 1;
+    var tbl_id: int = v.threads[tid].frames[top_i].cont_a;
+    var n: int = v.threads[tid].frames[top_i].cont_b;
+    var cstate: int = v.threads[tid].frames[top_i].cont_c;
+    var comp_fn: value::Value = v.threads[tid].frames[top_i].cont_val;
+    var mbase: int = v.threads[tid].frames[top_i].base;
+
+    var[mut] width: int = v.threads[tid].frames[top_i].cont_ints[0];
+    var[mut] lo: int = v.threads[tid].frames[top_i].cont_ints[1];
+    var[mut] mid: int = v.threads[tid].frames[top_i].cont_ints[2];
+    var[mut] hi: int = v.threads[tid].frames[top_i].cont_ints[3];
+    var[mut] l: int = v.threads[tid].frames[top_i].cont_ints[4];
+    var[mut] r: int = v.threads[tid].frames[top_i].cont_ints[5];
+    var[mut] dst: int = v.threads[tid].frames[top_i].cont_ints[6];
+
+    if (cstate == 2) {
+        var[mut] cmp_res: value::Value = value::Value::Nil;
+        if (mbase < .len(v.threads[tid].stack)) {
+            cmp_res = v.threads[tid].stack[mbase];
+        };
+        if (value::is_truthy([bor]cmp_res)) {
+            return ret_err("invalid order function for sorting");
+        };
+        var check_i: int = v.threads[tid].frames[top_i].cont_ints[0] + 1;
+        if (check_i < n) {
+            v.threads[tid].frames[top_i].cont_ints[0] = check_i;
+            var cur_v: value::Value = v.threads[tid].frames[top_i].cont_list[check_i];
+            var prev_v: value::Value = v.threads[tid].frames[top_i].cont_list[check_i - 1];
+            var cargs: vec[value::Value] = { cur_v, prev_v };
+            var _pc: int = vm::push_call_frame(v, tid, comp_fn, [bor]cargs, mbase, 1, false) || on(e) {
+                return ret_err(e);
+            };
+            return vm::NativeOutcome::PushedFrame;
+        };
+        // Verification passed: write sorted elements back to table.
+        var[mut] wi: int = 0;
+        while (wi < n) {
+            var sv: value::Value = v.threads[tid].frames[top_i].cont_list[wi];
+            var _s: int = heap::table_raw_set(v, tbl_id, value::Value::Int(wi + 1), sv) || on(e) {
+                return ret_err(e);
+            };
+            wi = wi + 1;
+        };
+        return ret_none();
+    };
+
+    if (cstate == 1) {
+        var[mut] cmp_res: value::Value = value::Value::Nil;
+        if (mbase < .len(v.threads[tid].stack)) {
+            cmp_res = v.threads[tid].stack[mbase];
+        };
+        if (value::is_truthy([bor]cmp_res)) {
+            var rv: value::Value = v.threads[tid].frames[top_i].cont_list[r];
+            v.threads[tid].frames[top_i].cont_list[n + dst] = rv;
+            r = r + 1;
+        } else {
+            var lv: value::Value = v.threads[tid].frames[top_i].cont_list[l];
+            v.threads[tid].frames[top_i].cont_list[n + dst] = lv;
+            l = l + 1;
+        };
+        dst = dst + 1;
+    };
+
+    while (width < n) {
+        while (lo < n) {
+            if (l < mid and r < hi) {
+                v.threads[tid].frames[top_i].cont_ints[0] = width;
+                v.threads[tid].frames[top_i].cont_ints[1] = lo;
+                v.threads[tid].frames[top_i].cont_ints[2] = mid;
+                v.threads[tid].frames[top_i].cont_ints[3] = hi;
+                v.threads[tid].frames[top_i].cont_ints[4] = l;
+                v.threads[tid].frames[top_i].cont_ints[5] = r;
+                v.threads[tid].frames[top_i].cont_ints[6] = dst;
+                v.threads[tid].frames[top_i].cont_c = 1;
+                var rv: value::Value = v.threads[tid].frames[top_i].cont_list[r];
+                var lv: value::Value = v.threads[tid].frames[top_i].cont_list[l];
+                var cargs: vec[value::Value] = { rv, lv };
+                var _pc: int = vm::push_call_frame(v, tid, comp_fn, [bor]cargs, mbase, 1, false) || on(e) {
+                    return ret_err(e);
+                };
+                return vm::NativeOutcome::PushedFrame;
+            };
+            while (l < mid) {
+                var lv: value::Value = v.threads[tid].frames[top_i].cont_list[l];
+                v.threads[tid].frames[top_i].cont_list[n + dst] = lv;
+                l = l + 1;
+                dst = dst + 1;
+            };
+            while (r < hi) {
+                var rv: value::Value = v.threads[tid].frames[top_i].cont_list[r];
+                v.threads[tid].frames[top_i].cont_list[n + dst] = rv;
+                r = r + 1;
+                dst = dst + 1;
+            };
+            var[mut] cp: int = lo;
+            while (cp < hi) {
+                var av: value::Value = v.threads[tid].frames[top_i].cont_list[n + cp];
+                v.threads[tid].frames[top_i].cont_list[cp] = av;
+                cp = cp + 1;
+            };
+            lo = lo + width * 2;
+            mid = .min(lo + width, n);
+            hi = .min(lo + width * 2, n);
+            l = lo;
+            r = mid;
+            dst = lo;
+        };
+        width = width * 2;
+        lo = 0;
+        mid = .min(width, n);
+        hi = .min(width * 2, n);
+        l = 0;
+        r = mid;
+        dst = 0;
+    };
+
+    // Verify strict weak ordering: comp(items[i], items[i - 1]) must be false for all i = 1..n-1.
+    if (n >= 2) {
+        v.threads[tid].frames[top_i].cont_c = 2;
+        v.threads[tid].frames[top_i].cont_ints[0] = 1;
+        var cur_v: value::Value = v.threads[tid].frames[top_i].cont_list[1];
+        var prev_v: value::Value = v.threads[tid].frames[top_i].cont_list[0];
+        var cargs: vec[value::Value] = { cur_v, prev_v };
+        var _pc: int = vm::push_call_frame(v, tid, comp_fn, [bor]cargs, mbase, 1, false) || on(e) {
+            return ret_err(e);
+        };
+        return vm::NativeOutcome::PushedFrame;
+    };
+
+    // Write sorted elements back to table.
+    var[mut] wi: int = 0;
+    while (wi < n) {
+        var sv: value::Value = v.threads[tid].frames[top_i].cont_list[wi];
+        var _s: int = heap::table_raw_set(v, tbl_id, value::Value::Int(wi + 1), sv) || on(e) {
+            return ret_err(e);
+        };
+        wi = wi + 1;
+    };
+    return ret_none();
+};
+
+// Compile a small Lua helper closure on demand for metamethod-aware table operations.
+pro dispatch_table_meta_lua(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    reg_key: str,
+    lua_src: str,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): vm::NativeOutcome = {
+    var reg: int = v.registry_table;
+    var[mut] helper: value::Value = heap::table_raw_get_cstr([bor]v, reg, reg_key);
+    if (value::is_nil([bor]helper)) {
+        var bytes: vec[u8] = .str_bytes(lua_src);
+        var g_id: int = v.globals_table;
+        var cid: int = compiler::load_chunk(v, [bor]bytes, "=[table]", "t", value::Value::Table(g_id)) || on(e) {
+            return ret_err(e.msg);
+        };
+        helper = value::Value::Closure(cid);
+        heap::set_field_str(v, reg, reg_key, helper);
+    };
+    var[mut] cargs: vec[value::Value] = {};
+    var[mut] i: int = 0;
+    while (i < argc) {
+        cargs.push(v.threads[tid].stack[base + i]);
+        i = i + 1;
+    };
+    var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+    var _pc: int = vm::push_call_frame(v, tid, helper, [bor]cargs, ret_dest, exp_ret, false) || on(e) {
+        return ret_err(e);
+    };
+    return vm::NativeOutcome::PushedFrame;
+};
+
+pro call_table(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    native_id: int,
+    tag: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): vm::NativeOutcome = {
+    if (argc == -1 and tag == TBL_SORT) {
+        return resume_sort_cont(v, tid, native_id, ret_dest, exp_ret);
+    };
+    when(tag) {
+        case(TBL_CONCAT) {
+            var tbl_id: int = check_table_arg([bor]v, tid, base, argc, 0, "concat") || on(e) { return ret_err(e); };
+            var[mut] use_meta_concat: bol = v.tables[tbl_id].metatable >= 0;
+            if (not use_meta_concat and argc >= 2) {
+                var sep_v: value::Value = arg_at([bor]v, tid, base, argc, 1);
+                if (not value::is_nil([bor]sep_v) and not value::is_nil([bor]vm::get_meta_field([bor]v, [bor]sep_v, value::MM_CONCAT))) {
+                    use_meta_concat = true;
+                };
+            };
+            if (use_meta_concat) {
+                var src: str = "local t,sep,i,j=... i=i or 1 j=j or #t if i>j then return '' end local res=t[j] local has_sep=(sep~=nil and sep~='') if type(res)~='string' and type(res)~='number' then local mt=getmetatable(res) if not (mt and mt.__concat) then error('invalid value ('..type(res)..') at index '..tostring(j)..' in table for concat') end end local k=j-1 while k>=i do local v=t[k] if has_sep then res=v..(sep..res) else res=v..res end k=k-1 end if i==j and type(res)=='number' then return tostring(res) end return res";
+                return dispatch_table_meta_lua(v, tid, "_TBL_M_CONCAT", src, base, argc, ret_dest, exp_ret);
+            };
+            var[mut] sep: vec[u8] = {};
+            if (argc >= 2 and not value::is_nil([bor]v.threads[tid].stack[base + 1])) {
+                sep = check_str_bytes_arg(v, tid, base, argc, 1, "concat") || on(e) { return ret_err(e); };
+            };
+            var tlen: int = heap::table_raw_len([bor]v, tbl_id);
+            var i_idx: int = opt_int_arg([bor]v, tid, base, argc, 2, 1, "concat") || on(e) { return ret_err(e); };
+            var j_idx: int = opt_int_arg([bor]v, tid, base, argc, 3, tlen, "concat") || on(e) { return ret_err(e); };
+            // Check if any element carries __concat metamethod; if so delegate to right-fold Lua helper.
+            var[mut] chk: int = i_idx;
+            while (chk <= j_idx) {
+                var el: value::Value = heap::table_raw_get([bor]v, tbl_id, value::Value::Int(chk));
+                if (not value::is_nil([bor]vm::get_meta_field([bor]v, [bor]el, value::MM_CONCAT))) {
+                    var src2: str = "local t,sep,i,j=... i=i or 1 j=j or #t if i>j then return '' end local res=t[j] local has_sep=(sep~=nil and sep~='') local k=j-1 while k>=i do local v=t[k] if has_sep then res=v..(sep..res) else res=v..res end k=k-1 end return res";
+                    return dispatch_table_meta_lua(v, tid, "_TBL_M_CONCAT2", src2, base, argc, ret_dest, exp_ret);
+                };
+                if (chk == value::INT_MAX) { break; };
+                chk = chk + 1;
+            };
+            var[mut] out: vec[u8] = {};
+            var[mut] k: int = i_idx;
+            while (k <= j_idx) {
+                if (v.fuel_enabled) {
+                    if (v.fuel_remaining <= 0) {
+                        return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit));
+                    };
+                    v.fuel_remaining = v.fuel_remaining - 1;
+                };
+                if (k > i_idx) {
+                    if (.len(out) + .len(sep) > value::MAX_STRING_LEN) {
+                        return ret_err("concatenation result is too long");
+                    };
+                    if (v.memory_limit > 0 and (v.mem_bytes - v.mem_base_bytes) + .len(out) + .len(sep) > v.memory_limit) {
+                        if (v.gc_running) { heap::gc_collect(v); };
+                        if ((v.mem_bytes - v.mem_base_bytes) + .len(out) + .len(sep) > v.memory_limit) {
+                            return vm::NativeOutcome::Raise(value::make_err_memory(v.memory_limit));
+                        };
+                    };
+                    value::bytes_push_vec([mut, bor]out, [bor]sep);
+                };
+                var elem: value::Value = heap::table_raw_get([bor]v, tbl_id, value::Value::Int(k));
+                var part_opt: opt[vec[u8]] = vm::value_to_concat_bytes([bor]v, [bor]elem);
+                when(part_opt) {
+                    on(pb) {
+                        if (.len(out) + .len(pb) > value::MAX_STRING_LEN) {
+                            return ret_err("concatenation result is too long");
+                        };
+                        if (v.memory_limit > 0 and (v.mem_bytes - v.mem_base_bytes) + .len(out) + .len(pb) > v.memory_limit) {
+                            if (v.gc_running) { heap::gc_collect(v); };
+                            if ((v.mem_bytes - v.mem_base_bytes) + .len(out) + .len(pb) > v.memory_limit) {
+                                return vm::NativeOutcome::Raise(value::make_err_memory(v.memory_limit));
+                            };
+                        };
+                        value::bytes_push_vec([mut, bor]out, [bor]pb);
+                    }
+                    * {
+                        return ret_err("invalid value (" + value::type_name([bor]elem) + ") at index " + std::fmt::int_to_str(k) + " in table for 'concat'");
+                    }
+                };
+                if (k == value::INT_MAX) { break; };
+                k = k + 1;
+            };
+            var sid: int = heap::intern_bytes(v, [mov]out);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        case(TBL_INSERT) {
+            var tbl_id: int = check_table_arg([bor]v, tid, base, argc, 0, "insert") || on(e) { return ret_err(e); };
+            if (v.tables[tbl_id].readonly) { return ret_err("cannot modify a frozen table"); };
+            if (v.tables[tbl_id].metatable >= 0) {
+                var src: str = "local n=select('#',...) if n==2 then local t,val=... local sz=#t if sz==9223372036854775807 then error('position out of bounds') end t[sz+1]=val elseif n==3 then local t,pos,val=... if math.type(pos)~='integer' then error('bad argument #2 to insert') end local sz=#t if sz==9223372036854775807 then error('position out of bounds') end local e=sz+1 if pos<1 or pos>e then error('position out of bounds') end local i=e while i>pos do t[i]=t[i-1] i=i-1 end t[pos]=val else error('wrong number of arguments to insert') end";
+                return dispatch_table_meta_lua(v, tid, "_TBL_M_INSERT", src, base, argc, ret_dest, exp_ret);
+            };
+            var tlen: int = heap::table_raw_len([bor]v, tbl_id);
+            if (argc == 2) {
+                var val_in: value::Value = arg_at([bor]v, tid, base, argc, 1);
+                var _s: int = heap::table_raw_set(v, tbl_id, value::Value::Int(tlen + 1), val_in) || on(e) { return ret_err(e); };
+                return ret_none();
+            } else if (argc == 3) {
+                var pos: int = check_int_arg([bor]v, tid, base, argc, 1, "insert") || on(e) { return ret_err(e); };
+                if (pos < 1 or pos > tlen + 1) {
+                    return ret_err("bad argument #2 to 'insert' (position out of bounds)");
+                };
+                var val_in: value::Value = arg_at([bor]v, tid, base, argc, 2);
+                var[mut] i: int = tlen;
+                while (i >= pos) {
+                    var mv: value::Value = heap::table_raw_get([bor]v, tbl_id, value::Value::Int(i));
+                    var _s: int = heap::table_raw_set(v, tbl_id, value::Value::Int(i + 1), mv) || on(e) { return ret_err(e); };
+                    i = i - 1;
+                };
+                var _s2: int = heap::table_raw_set(v, tbl_id, value::Value::Int(pos), val_in) || on(e) { return ret_err(e); };
+                return ret_none();
+            };
+            return ret_err("wrong number of arguments to 'insert'");
+        }
+        case(TBL_REMOVE) {
+            var tbl_id: int = check_table_arg([bor]v, tid, base, argc, 0, "remove") || on(e) { return ret_err(e); };
+            if (v.tables[tbl_id].readonly) { return ret_err("cannot modify a frozen table"); };
+            if (v.tables[tbl_id].metatable >= 0) {
+                var src: str = "local t,pos=... local sz=#t if pos==nil then pos=sz end if math.type(pos)~='integer' then error('bad argument #2 to remove') end if pos~=sz and (pos<1 or (sz<9223372036854775807 and pos>sz+1)) then error('position out of bounds') end local r=t[pos] local i=pos while i<sz do t[i]=t[i+1] i=i+1 end t[i]=nil return r";
+                return dispatch_table_meta_lua(v, tid, "_TBL_M_REMOVE", src, base, argc, ret_dest, exp_ret);
+            };
+            var tlen: int = heap::table_raw_len([bor]v, tbl_id);
+            var pos: int = opt_int_arg([bor]v, tid, base, argc, 1, tlen, "remove") || on(e) { return ret_err(e); };
+            if (pos != tlen and (pos < 1 or pos > tlen + 1)) {
+                return ret_err("bad argument #2 to 'remove' (position out of bounds)");
+            };
+            var removed: value::Value = heap::table_raw_get([bor]v, tbl_id, value::Value::Int(pos));
+            var[mut] i: int = pos;
+            while (i < tlen) {
+                var nxt: value::Value = heap::table_raw_get([bor]v, tbl_id, value::Value::Int(i + 1));
+                var _s: int = heap::table_raw_set(v, tbl_id, value::Value::Int(i), nxt) || on(e) { return ret_err(e); };
+                i = i + 1;
+            };
+            var _sn: int = heap::table_raw_set(v, tbl_id, value::Value::Int(i), value::Value::Nil) || on(e) { return ret_err(e); };
+            return ret_one(v, tid, ret_dest, removed);
+        }
+        case(TBL_MOVE) {
+            var a1: int = check_table_arg([bor]v, tid, base, argc, 0, "move") || on(e) { return ret_err(e); };
+            var f: int = check_int_arg([bor]v, tid, base, argc, 1, "move") || on(e) { return ret_err(e); };
+            var e_idx: int = check_int_arg([bor]v, tid, base, argc, 2, "move") || on(e) { return ret_err(e); };
+            var t_idx: int = check_int_arg([bor]v, tid, base, argc, 3, "move") || on(e) { return ret_err(e); };
+            var[mut] a2: int = a1;
+            if (argc >= 5 and not value::is_nil([bor]v.threads[tid].stack[base + 4])) {
+                a2 = check_table_arg([bor]v, tid, base, argc, 4, "move") || on(e) { return ret_err(e); };
+            };
+            if (v.tables[a2].readonly) { return ret_err("cannot modify a frozen table"); };
+            if (v.tables[a1].metatable >= 0 or v.tables[a2].metatable >= 0) {
+                var src: str = "local a1,f,e,t,a2=... a2=a2 or a1 if e>=f then if (f<=0 and e>=9223372036854775807+f) or (e-f>=9223372036854775807) then error('too many elements to move') end local n=e-f+1 if t>9223372036854775807-n+1 then error('destination wrap around') end if t>e or t<=f or a2~=a1 then for i=0,n-1 do a2[t+i]=a1[f+i] end else for i=n-1,0,-1 do a2[t+i]=a1[f+i] end end end return a2";
+                return dispatch_table_meta_lua(v, tid, "_TBL_M_MOVE", src, base, argc, ret_dest, exp_ret);
+            };
+            if (e_idx >= f) {
+                if ((f <= 0 and e_idx >= value::INT_MAX + f) or (e_idx - f >= value::INT_MAX)) {
+                    return ret_err("too many elements to move");
+                };
+                var n: int = e_idx - f + 1;
+                if (t_idx > value::INT_MAX - n + 1) {
+                    return ret_err("destination wrap around");
+                };
+                if (t_idx > e_idx or t_idx <= f or a2 != a1) {
+                    var[mut] i: int = 0;
+                    while (i < n) {
+                        if (v.fuel_enabled) {
+                            if (v.fuel_remaining <= 0) {
+                                return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit));
+                            };
+                            v.fuel_remaining = v.fuel_remaining - 1;
+                        };
+                        var mv: value::Value = heap::table_raw_get([bor]v, a1, value::Value::Int(f + i));
+                        var _s: int = heap::table_raw_set(v, a2, value::Value::Int(t_idx + i), mv) || on(e) { return ret_err(e); };
+                        if (v.memory_limit > 0 and v.mem_bytes - v.mem_base_bytes > v.memory_limit) {
+                            if (v.gc_running) { heap::gc_collect(v); };
+                            if (v.mem_bytes - v.mem_base_bytes > v.memory_limit) {
+                                return vm::NativeOutcome::Raise(value::make_err_memory(v.memory_limit));
+                            };
+                        };
+                        i = i + 1;
+                    };
+                } else {
+                    var[mut] i: int = n - 1;
+                    while (i >= 0) {
+                        if (v.fuel_enabled) {
+                            if (v.fuel_remaining <= 0) {
+                                return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit));
+                            };
+                            v.fuel_remaining = v.fuel_remaining - 1;
+                        };
+                        var mv: value::Value = heap::table_raw_get([bor]v, a1, value::Value::Int(f + i));
+                        var _s: int = heap::table_raw_set(v, a2, value::Value::Int(t_idx + i), mv) || on(e) { return ret_err(e); };
+                        if (v.memory_limit > 0 and v.mem_bytes - v.mem_base_bytes > v.memory_limit) {
+                            if (v.gc_running) { heap::gc_collect(v); };
+                            if (v.mem_bytes - v.mem_base_bytes > v.memory_limit) {
+                                return vm::NativeOutcome::Raise(value::make_err_memory(v.memory_limit));
+                            };
+                        };
+                        i = i - 1;
+                    };
+                };
+            };
+            return ret_one(v, tid, ret_dest, value::Value::Table(a2));
+        }
+        case(TBL_PACK) {
+            var nt: int = heap::table_new(v, argc, 1);
+            var[mut] i: int = 0;
+            while (i < argc) {
+                var av: value::Value = v.threads[tid].stack[base + i];
+                var _s: int = heap::table_raw_set(v, nt, value::Value::Int(i + 1), av) || on(e) { return ret_err(e); };
+                i = i + 1;
+            };
+            heap::set_field_str(v, nt, "n", value::Value::Int(argc));
+            return ret_one(v, tid, ret_dest, value::Value::Table(nt));
+        }
+        case(TBL_UNPACK) {
+            var tbl_id: int = check_table_arg([bor]v, tid, base, argc, 0, "unpack") || on(e) { return ret_err(e); };
+            if (v.tables[tbl_id].metatable >= 0) {
+                var src: str = "local t,i,j=... i=i or 1 j=j or #t if i>j then return end if (i<0 and j>=9223372036854775807+i) or (j-i>=1000000) then error('too many results to unpack') end local b={} local n=0 local k=i while k<=j do n=n+1 b[n]=t[k] if k==9223372036854775807 then break end k=k+1 end return table.unpack(b,1,n)";
+                return dispatch_table_meta_lua(v, tid, "_TBL_M_UNPACK", src, base, argc, ret_dest, exp_ret);
+            };
+            var tlen: int = heap::table_raw_len([bor]v, tbl_id);
+            var i_idx: int = opt_int_arg([bor]v, tid, base, argc, 1, 1, "unpack") || on(e) { return ret_err(e); };
+            var j_idx: int = opt_int_arg([bor]v, tid, base, argc, 2, tlen, "unpack") || on(e) { return ret_err(e); };
+            if (i_idx > j_idx) { return ret_none(); };
+            if ((i_idx < 0 and j_idx >= value::INT_MAX + i_idx) or (j_idx - i_idx >= 1000000)) { return ret_err("too many results to unpack"); };
+            var ucnt: int = j_idx - i_idx + 1;
+            if (v.fuel_enabled) {
+                v.fuel_remaining = v.fuel_remaining - ucnt;
+                if (v.fuel_remaining <= 0) {
+                    return vm::NativeOutcome::Raise(value::make_err_fuel(v.fuel_limit));
+                };
+            };
+            if (v.memory_limit > 0 and (v.mem_bytes - v.mem_base_bytes) + ucnt * 24 > v.memory_limit) {
+                if (v.gc_running) { heap::gc_collect(v); };
+                if ((v.mem_bytes - v.mem_base_bytes) + ucnt * 24 > v.memory_limit) {
+                    return vm::NativeOutcome::Raise(value::make_err_memory(v.memory_limit));
+                };
+            };
+            var[mut] out: vec[value::Value] = {};
+            var[mut] k: int = i_idx;
+            while (k <= j_idx) {
+                out.push(heap::table_raw_get([bor]v, tbl_id, value::Value::Int(k)));
+                if (k == value::INT_MAX) { break; };
+                k = k + 1;
+            };
+            return ret_vals(v, tid, ret_dest, [bor]out);
+        }
+        case(TBL_SORT) {
+            var tbl_id: int = check_table_arg([bor]v, tid, base, argc, 0, "sort") || on(e) { return ret_err(e); };
+            if (v.tables[tbl_id].readonly) { return ret_err("cannot modify a frozen table"); };
+            var meta_sort_src: str = "local t,comp=... local n=#t if n>=2147483647 then error('array too big') end if n<=1 then return end local lt=comp or function(a,b) return a<b end local a={} for i=1,n do a[i]=t[i] end local aux={} local w=1 while w<n do local lo=1 while lo<=n do local mid=lo+w-1 if mid>n then mid=n end local hi=lo+2*w-1 if hi>n then hi=n end local l,r,d=lo,mid+1,lo while l<=mid and r<=hi do if lt(a[r],a[l]) then aux[d]=a[r] r=r+1 else aux[d]=a[l] l=l+1 end d=d+1 end while l<=mid do aux[d]=a[l] l=l+1 d=d+1 end while r<=hi do aux[d]=a[r] r=r+1 d=d+1 end for k=lo,hi do a[k]=aux[k] end lo=lo+2*w end w=w*2 end for i=2,n do if lt(a[i],a[i-1]) then error('invalid order function for sorting') end end for i=1,n do t[i]=a[i] end";
+            if (v.tables[tbl_id].metatable >= 0) {
+                return dispatch_table_meta_lua(v, tid, "_TBL_M_SORT", meta_sort_src, base, argc, ret_dest, exp_ret);
+            };
+            var n: int = heap::table_raw_len([bor]v, tbl_id);
+            if (n >= MAX_SORT_LEN) { return ret_err("array too big"); };
+            if (n <= 1) { return ret_none(); };
+            var[mut] has_comp: bol = false;
+            var[mut] comp_fn: value::Value = value::Value::Nil;
+            if (argc >= 2 and not value::is_nil([bor]v.threads[tid].stack[base + 1])) {
+                comp_fn = arg_at([bor]v, tid, base, argc, 1);
+                has_comp = true;
+            };
+            var[mut] items: vec[value::Value] = {};
+            items.reserve(n);
+            var[mut] i: int = 1;
+            while (i <= n) {
+                items.push(heap::table_raw_get([bor]v, tbl_id, value::Value::Int(i)));
+                i = i + 1;
+            };
+            if (not has_comp) {
+                var[mut] sort_err: str = "";
+                var _s: int = sort_values_default([bor]v, [mut, bor]items) || on(e) { sort_err = e; 0 };
+                if (.len(sort_err) > 0) {
+                    if (sort_err == "__LUNA_SORT_META__") {
+                        return dispatch_table_meta_lua(v, tid, "_TBL_M_SORT", meta_sort_src, base, argc, ret_dest, exp_ret);
+                    };
+                    return ret_err(sort_err);
+                };
+                i = 0;
+                while (i < n) {
+                    var _w: int = heap::table_raw_set(v, tbl_id, value::Value::Int(i + 1), items[i]) || on(e) { return ret_err(e); };
+                    i = i + 1;
+                };
+                return ret_none();
+            };
+            // Custom comparator: push stackless FRAME_SORT_CONT.
+            var[mut] buf: vec[value::Value] = {};
+            buf.reserve(n * 2);
+            i = 0;
+            while (i < n) { buf.push(items[i]); i = i + 1; };
+            i = 0;
+            while (i < n) { buf.push(value::Value::Nil); i = i + 1; };
+            var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+            var mbase: int = .len(v.threads[tid].stack);
+            var[mut] sfr: heap::CallFrame = heap::default_frame();
+            sfr.kind = heap::FRAME_SORT_CONT;
+            sfr.native_id = native_id;
+            sfr.base = mbase;
+            sfr.return_dest = ret_dest;
+            sfr.expected_results = exp_ret;
+            sfr.cont_a = tbl_id;
+            sfr.cont_b = n;
+            sfr.cont_c = 0;
+            sfr.cont_val = comp_fn;
+            sfr.cont_list = [mov]buf;
+            sfr.cont_ints = { 1, 0, .min(1, n), .min(2, n), 0, .min(1, n), 0 };
+            v.threads[tid].frames.push([mov]sfr);
+            return vm::NativeOutcome::PushedFrame;
+        }
+        case(TBL_FREEZE) {
+            var tbl_id: int = check_table_arg([bor]v, tid, base, argc, 0, "freeze") || on(e) { return ret_err(e); };
+            v.tables[tbl_id].readonly = true;
+            return ret_one(v, tid, ret_dest, value::Value::Table(tbl_id));
+        }
+        case(TBL_ISFROZEN) {
+            var tbl_id: int = check_table_arg([bor]v, tid, base, argc, 0, "isfrozen") || on(e) { return ret_err(e); };
+            var ro: bol = v.tables[tbl_id].readonly;
+            return ret_one(v, tid, ret_dest, value::Value::Bool(ro));
+        }
+        case(TBL_CLEAR) {
+            var tbl_id: int = check_table_arg([bor]v, tid, base, argc, 0, "clear") || on(e) { return ret_err(e); };
+            var _c: int = heap::table_clear(v, tbl_id) || on(e) { return ret_err(e); };
+            return ret_one(v, tid, ret_dest, value::Value::Table(tbl_id));
+        }
+        case(TBL_INTERCEPTALL) {
+            var tbl_id: int = check_table_arg([bor]v, tid, base, argc, 0, "interceptall") || on(e) { return ret_err(e); };
+            var[mut] on_flag: bol = true;
+            if (argc >= 2 and not value::is_nil([bor]v.threads[tid].stack[base + 1])) {
+                on_flag = value::is_truthy([bor]v.threads[tid].stack[base + 1]);
+            };
+            v.tables[tbl_id].intercept_all = on_flag;
+            return ret_one(v, tid, ret_dest, value::Value::Table(tbl_id));
+        }
+        * { return ret_err("unknown table function"); }
+    };
+};

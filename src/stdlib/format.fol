@@ -1,0 +1,703 @@
+// Lua 5.4 string.format implementation.
+
+pro fmt_push_repeat(out[mut, bor]: vec[u8], ch: int, count: int): non = {
+    var[mut] i: int = 0;
+    var b: u8 = value::to_u8(ch);
+    while (i < count) {
+        out.push(b);
+        i = i + 1;
+    };
+    return;
+};
+
+fun fmt_uint_base(n_in: int, base: int, upper: bol): str = {
+    if (n_in == 0) { return "0"; };
+    var digits: str = "0123456789abcdef";
+    if (upper) { digits = "0123456789ABCDEF"; };
+    var[mut] rev: vec[u8] = {};
+    var[mut] n: int = n_in;
+    // Handle negative (high bit set) as unsigned 64-bit integer without overflow.
+    if (n < 0) {
+        var half: int = .ushr(n, 1);
+        var qh: int = half / base;
+        var rh: int = half % base;
+        var rem_total: int = rh * 2 + .bit_and(n, 1);
+        var q: int = qh * 2 + (rem_total / base);
+        var rem: int = rem_total % base;
+        rev.push(value::to_u8(std::strn::byte_at(digits, rem)));
+        n = q;
+    };
+    while (n > 0) {
+        var rem: int = n % base;
+        rev.push(value::to_u8(std::strn::byte_at(digits, rem)));
+        n = n / base;
+    };
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = .len(rev) - 1;
+    while (i >= 0) {
+        out.push(rev[i]);
+        i = i - 1;
+    };
+    return .str_from_bytes([mov]out);
+};
+
+// Format integer with flags, width, precision, and prefix.
+pro fmt_apply_int_pad(
+    out[mut, bor]: vec[u8],
+    sign: str,
+    prefix: str,
+    digits: str,
+    flag_minus: bol,
+    flag_zero: bol,
+    width: int,
+    has_prec: bol,
+    prec: int,
+): non = {
+    var[mut] dstr: str = digits;
+    if (has_prec and prec == 0 and dstr == "0") { dstr = ""; };
+    var[mut] zpad: int = 0;
+    if (has_prec and prec > .len(dstr)) {
+        zpad = prec - .len(dstr);
+    };
+    var body_len: int = .len(sign) + .len(prefix) + zpad + .len(dstr);
+    var pad: int = width - body_len;
+    if (pad > 0 and not flag_minus and (not flag_zero or has_prec)) {
+        fmt_push_repeat(out, 32, pad);
+    };
+    value::bytes_push_str(out, sign);
+    value::bytes_push_str(out, prefix);
+    if (pad > 0 and not flag_minus and flag_zero and not has_prec) {
+        fmt_push_repeat(out, 48, pad);
+    };
+    fmt_push_repeat(out, 48, zpad);
+    value::bytes_push_str(out, dstr);
+    if (pad > 0 and flag_minus) {
+        fmt_push_repeat(out, 32, pad);
+    };
+    return;
+};
+
+// Format finite non-negative float in fixed notation with `prec` fractional digits.
+fun fmt_fixed_pos(x_in: flt, prec: int, alt_form: bol): str = {
+    var[mut] p: int = prec;
+    if (p < 0) { p = 0; };
+    if (p > 99) { p = 99; };
+    var[mut] s: str = std::fmt::float_to_str(x_in, p);
+    if (p == 0) {
+        if (alt_form and std::strn::find(s, ".") < 0) {
+            return s + ".";
+        };
+        return s;
+    };
+    var dot: int = std::strn::find(s, ".");
+    var[mut] have: int = 0;
+    if (dot < 0) {
+        s = s + ".";
+    } else {
+        have = .len(s) - dot - 1;
+    };
+    while (have < p) {
+        s = s + "0";
+        have = have + 1;
+    };
+    return s;
+};
+
+// Format finite non-negative float in scientific notation (e/E).
+fun fmt_sci_pos(x_in: flt, prec: int, upper: bol, alt_form: bol): str = {
+    var[mut] exp: int = 0;
+    var[mut] m: flt = x_in;
+    if (m != 0.0) {
+        while (m >= 10.0) { m = m / 10.0; exp = exp + 1; };
+        while (m < 1.0) { m = m * 10.0; exp = exp - 1; };
+    };
+    var[mut] mant: str = fmt_fixed_pos(m, prec, alt_form);
+    if (.len(mant) >= 2 and std::strn::byte_at(mant, 0) == 49 and std::strn::byte_at(mant, 1) == 48) {
+        m = 1.0;
+        exp = exp + 1;
+        mant = fmt_fixed_pos(m, prec, alt_form);
+    };
+    var e_ch: str = "e";
+    if (upper) { e_ch = "E"; };
+    var[mut] esign: str = "+";
+    var[mut] eabs: int = exp;
+    if (eabs < 0) { esign = "-"; eabs = 0 - eabs; };
+    var estr: str = std::fmt::int_to_str(eabs);
+    if (.len(estr) < 2) { estr = "0" + estr; };
+    return mant + e_ch + esign + estr;
+};
+
+// Format finite non-negative float in %g/%G notation.
+fun fmt_gen_pos(x_in: flt, prec_in: int, upper: bol, alt_form: bol): str = {
+    var[mut] prec: int = prec_in;
+    if (prec == 0) { prec = 1; };
+    var[mut] exp: int = 0;
+    var[mut] m: flt = x_in;
+    if (m != 0.0) {
+        while (m >= 10.0) { m = m / 10.0; exp = exp + 1; };
+        while (m < 1.0) { m = m * 10.0; exp = exp - 1; };
+    };
+    var[mut] raw: str = "";
+    if (exp < -4 or exp >= prec) {
+        raw = fmt_sci_pos(x_in, prec - 1, upper, alt_form);
+        if (not alt_form) {
+            // Strip trailing zeros before e/E.
+            var epos: int = std::strn::find(raw, "e");
+            if (epos < 0) { epos = std::strn::find(raw, "E"); };
+            if (epos > 0) {
+                var head: str = std::strn::sub(raw, 0, epos);
+                var tail: str = std::strn::sub(raw, epos, .len(raw) - epos);
+                if (std::strn::find(head, ".") >= 0) {
+                    var[mut] end_h: int = .len(head);
+                    while (end_h > 0 and std::strn::byte_at(head, end_h - 1) == 48) { end_h = end_h - 1; };
+                    if (end_h > 0 and std::strn::byte_at(head, end_h - 1) == 46) { end_h = end_h - 1; };
+                    raw = std::strn::sub(head, 0, end_h) + tail;
+                };
+            };
+        };
+        return raw;
+    };
+    var fprec: int = prec - 1 - exp;
+    if (fprec < 0) { fprec = 0; };
+    raw = fmt_fixed_pos(x_in, fprec, alt_form);
+    if (not alt_form and std::strn::find(raw, ".") >= 0) {
+        var[mut] end_r: int = .len(raw);
+        while (end_r > 0 and std::strn::byte_at(raw, end_r - 1) == 48) { end_r = end_r - 1; };
+        if (end_r > 0 and std::strn::byte_at(raw, end_r - 1) == 46) { end_r = end_r - 1; };
+        raw = std::strn::sub(raw, 0, end_r);
+    };
+    return raw;
+};
+
+// Format finite non-negative float in hex float (%a/%A).
+fun fmt_hex_flt_pos(x_in: flt, has_prec: bol, prec: int, upper: bol, alt_form: bol): str = {
+    var px: str = "0x";
+    var pe: str = "p";
+    var digits: str = "0123456789abcdef";
+    if (upper) { px = "0X"; pe = "P"; digits = "0123456789ABCDEF"; };
+    if (x_in == 0.0) {
+        var[mut] frac0: str = "";
+        if (has_prec and prec > 0) {
+            frac0 = ".";
+            var[mut] i: int = 0;
+            while (i < prec) { frac0 = frac0 + "0"; i = i + 1; };
+        } else if (alt_form) {
+            frac0 = ".";
+        };
+        return px + "0" + frac0 + pe + "+0";
+    };
+    var bits: int = .flt_bits(x_in);
+    var exp_bits: int = .bit_and(.ushr(bits, 52), 2047);
+    var mant_bits: int = .bit_and(bits, 4503599627370495); // (1<<52)-1
+    var[mut] exp: int = exp_bits - 1023;
+    var[mut] lead: str = "1";
+    if (exp_bits == 0) {
+        exp = -1022;
+        lead = "0";
+    };
+    var[mut] nibbles: vec[int] = {};
+    var[mut] shift: int = 48;
+    while (shift >= 0) {
+        nibbles.push(.bit_and(.ushr(mant_bits, shift), 15));
+        shift = shift - 4;
+    };
+    var[mut] last_nz: int = 12;
+    while (last_nz >= 0 and nibbles[last_nz] == 0) { last_nz = last_nz - 1; };
+    var[mut] frac_len: int = last_nz + 1;
+    if (has_prec) { frac_len = prec; };
+    var[mut] fstr: str = "";
+    var[mut] i: int = 0;
+    while (i < frac_len) {
+        var[mut] nib: int = 0;
+        if (i < 13) { nib = nibbles[i]; };
+        fstr = fstr + std::strn::sub(digits, nib, 1);
+        i = i + 1;
+    };
+    var[mut] dot: str = "";
+    if (.len(fstr) > 0 or alt_form) { dot = "."; };
+    var[mut] esign: str = "+";
+    var[mut] eabs: int = exp;
+    if (eabs < 0) { esign = "-"; eabs = 0 - eabs; };
+    return px + lead + dot + fstr + pe + esign + std::fmt::int_to_str(eabs);
+};
+
+// Format Lua %q literal safely.
+pro fmt_quote_value(v[bor]: heap::Vm, val_in[bor]: value::Value, out[mut, bor]: vec[u8]): int / str = {
+    when(val_in) {
+        is(value::Value::Nil) { value::bytes_push_str(out, "nil"); return 0; }
+        is(value::Value::Bool(b)) {
+            if (b) { value::bytes_push_str(out, "true"); } else { value::bytes_push_str(out, "false"); };
+            return 0;
+        }
+        is(value::Value::Int(i)) {
+            if (i == value::int_min()) {
+                value::bytes_push_str(out, "0x8000000000000000");
+            } else {
+                value::bytes_push_str(out, std::fmt::int_to_str(i));
+            };
+            return 0;
+        }
+        is(value::Value::Float(f)) {
+            if (f != f) {
+                value::bytes_push_str(out, "(0/0)");
+                return 0;
+            };
+            if (f == value::pos_inf()) {
+                value::bytes_push_str(out, "1e9999");
+                return 0;
+            };
+            if (f == value::neg_inf()) {
+                value::bytes_push_str(out, "-1e9999");
+                return 0;
+            };
+            var bits: int = .flt_bits(f);
+            var neg: bol = .ushr(bits, 63) != 0;
+            var abs_f: flt = f;
+            if (neg) { value::bytes_push_str(out, "-"); };
+            var hf: str = fmt_hex_flt_pos(.flt_abs(abs_f), false, 0, false, false);
+            value::bytes_push_str(out, hf);
+            return 0;
+        }
+        is(value::Value::Str(sid)) {
+            var bytes: vec[u8] = v.strings[sid].bytes;
+            var n: int = .len(bytes);
+            out.push(value::to_u8(34)); // '"'
+            var[mut] i: int = 0;
+            while (i < n) {
+                var c: int = value::u8_to_int(bytes[i]);
+                if (c == 34 or c == 92 or c == 10) {
+                    out.push(value::to_u8(92));
+                    out.push(value::to_u8(c));
+                } else if (c < 32 or c == 127) {
+                    var next_digit: bol = i + 1 < n and value::u8_to_int(bytes[i + 1]) >= 48 and value::u8_to_int(bytes[i + 1]) <= 57;
+                    out.push(value::to_u8(92));
+                    var ds: str = std::fmt::int_to_str(c);
+                    if (next_digit) {
+                        while (.len(ds) < 3) { ds = "0" + ds; };
+                    };
+                    value::bytes_push_str(out, ds);
+                } else {
+                    out.push(bytes[i]);
+                };
+                i = i + 1;
+            };
+            out.push(value::to_u8(34));
+            return 0;
+        }
+        * {
+            report "value has no literal form";
+        }
+    };
+};
+
+fun fmt_check_int_val(v[bor]: heap::Vm, val[bor]: value::Value, arg_num: int): int / str = {
+    var num_o: opt[value::Value] = vm::coerce_numeric(v, val);
+    when(num_o) {
+        on(nv) {
+            var iv: opt[int] = vm::coerce_int_strict([bor]nv);
+            when(iv) {
+                on(n) { return n; }
+                * {
+                    report "bad argument #" + std::fmt::int_to_str(arg_num) + " to 'format' (number has no integer representation)";
+                }
+            };
+        }
+        * {
+            report "bad argument #" + std::fmt::int_to_str(arg_num) + " to 'format' (number expected, got " + value::type_name(val) + ")";
+        }
+    };
+};
+
+fun fmt_check_flt_val(v[bor]: heap::Vm, val[bor]: value::Value, arg_num: int): flt / str = {
+    var fv: opt[flt] = vm::coerce_float(v, val);
+    when(fv) {
+        on(f) { return f; }
+        * {
+            report "bad argument #" + std::fmt::int_to_str(arg_num) + " to 'format' (number expected, got " + value::type_name(val) + ")";
+        }
+    };
+};
+
+pro fmt_append_s_bytes(
+    out[mut, bor]: vec[u8],
+    sb[bor]: vec[u8],
+    arg_num: int,
+    has_mods: bol,
+    flag_minus: bol,
+    width: int,
+    has_prec: bol,
+    prec: int,
+): int / str = {
+    if (has_mods) {
+        var slen: int = .len(sb);
+        var[mut] k: int = 0;
+        while (k < slen) {
+            if (value::u8_to_int(sb[k]) == 0) {
+                report "bad argument #" + std::fmt::int_to_str(arg_num) + " to 'format' (string contains zeros)";
+            };
+            k = k + 1;
+        };
+    };
+    var[mut] use_len: int = .len(sb);
+    if (has_prec and prec < use_len) { use_len = prec; };
+    var pad: int = width - use_len;
+    if (pad > 0 and not flag_minus) { fmt_push_repeat(out, 32, pad); };
+    var sl: vec[u8] = value::bytes_slice(sb, 0, use_len);
+    value::bytes_push_vec(out, [bor]sl);
+    if (pad > 0 and flag_minus) { fmt_push_repeat(out, 32, pad); };
+    return 0;
+};
+
+pro str_format_run(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    native_id: int,
+    ret_dest: int,
+    exp_ret: int,
+    args: vec[value::Value],
+    fmt: vec[u8],
+    start_i: int,
+    start_arg_i: int,
+    out_in: vec[u8],
+    in_cont: bol,
+): vm::NativeOutcome = {
+    var flen: int = .len(fmt);
+    var argc: int = .len(args);
+    var[mut] out: vec[u8] = out_in;
+    var[mut] i: int = start_i;
+    var[mut] arg_i: int = start_arg_i;
+
+    while (i < flen) {
+        if (.len(out) > value::MAX_STRING_LEN) { return ret_err("format result is too long"); };
+        var c: int = value::u8_to_int(fmt[i]);
+        if (c != 37) {
+            out.push(fmt[i]);
+            i = i + 1;
+        } else {
+            i = i + 1;
+            if (i >= flen) { return ret_err("invalid conversion '%' to 'format'"); };
+            if (value::u8_to_int(fmt[i]) == 37) {
+                out.push(value::to_u8(37));
+                i = i + 1;
+            } else {
+                var flags_start: int = i;
+                var[mut] flag_minus: bol = false;
+                var[mut] flag_plus: bol = false;
+                var[mut] flag_space: bol = false;
+                var[mut] flag_hash: bol = false;
+                var[mut] flag_zero: bol = false;
+                var[mut] has_flags: bol = false;
+                while (i < flen) {
+                    var fc: int = value::u8_to_int(fmt[i]);
+                    if (fc == 45) { flag_minus = true; has_flags = true; i = i + 1; }
+                    else if (fc == 43) { flag_plus = true; has_flags = true; i = i + 1; }
+                    else if (fc == 32) { flag_space = true; has_flags = true; i = i + 1; }
+                    else if (fc == 35) { flag_hash = true; has_flags = true; i = i + 1; }
+                    else if (fc == 48) { flag_zero = true; has_flags = true; i = i + 1; }
+                    else { break; };
+                };
+                var[mut] has_width: bol = false;
+                var[mut] width: int = 0;
+                var[mut] wdigits: int = 0;
+                while (i < flen and value::u8_to_int(fmt[i]) >= 48 and value::u8_to_int(fmt[i]) <= 57) {
+                    has_width = true;
+                    if (wdigits < 6) {
+                        width = width * 10 + (value::u8_to_int(fmt[i]) - 48);
+                    };
+                    wdigits = wdigits + 1;
+                    i = i + 1;
+                };
+                var[mut] has_prec: bol = false;
+                var[mut] prec: int = 0;
+                var[mut] pdigits: int = 0;
+                if (i < flen and value::u8_to_int(fmt[i]) == 46) {
+                    has_prec = true;
+                    i = i + 1;
+                    while (i < flen and value::u8_to_int(fmt[i]) >= 48 and value::u8_to_int(fmt[i]) <= 57) {
+                        if (pdigits < 6) {
+                            prec = prec * 10 + (value::u8_to_int(fmt[i]) - 48);
+                        };
+                        pdigits = pdigits + 1;
+                        i = i + 1;
+                    };
+                };
+                if (i - flags_start + 2 > 200) {
+                    return ret_err("invalid format (too long)");
+                };
+                if (has_width and (wdigits > 2 or width > 99)) {
+                    return ret_err("invalid format (invalid conversion)");
+                };
+                if (has_prec and (pdigits > 2 or prec > 99)) {
+                    return ret_err("invalid format (invalid conversion)");
+                };
+                if (i >= flen) { return ret_err("invalid conversion to 'format'"); };
+                var spec: int = value::u8_to_int(fmt[i]);
+                i = i + 1;
+
+                // Validate specifier-specific flag/precision restrictions.
+                if (spec == 113) {
+                    if (has_flags or has_width or has_prec) {
+                        return ret_err("specifier '%q' cannot have modifiers");
+                    };
+                } else if (spec == 99) {
+                    if (has_prec or flag_zero) {
+                        return ret_err("invalid format (invalid conversion)");
+                    };
+                } else if (spec == 115) {
+                    if (flag_zero) {
+                        return ret_err("invalid format (invalid conversion)");
+                    };
+                } else if (spec == 100 or spec == 105) {
+                    if (flag_hash) {
+                        return ret_err("invalid format (invalid conversion)");
+                    };
+                } else if (spec == 112) {
+                    if (has_prec) {
+                        return ret_err("invalid format (invalid conversion)");
+                    };
+                } else if (spec == 70) {
+                    return ret_err("invalid format (invalid conversion)");
+                };
+
+                if (arg_i >= argc) {
+                    return ret_err("bad argument #" + std::fmt::int_to_str(arg_i + 1) + " to 'format' (no value)");
+                };
+                var cur_arg: int = arg_i;
+                arg_i = arg_i + 1;
+                var av: value::Value = args[cur_arg];
+
+                if (spec == 99) {
+                    var iv: int = fmt_check_int_val([bor]v, [bor]av, cur_arg + 1) || on(e) { return ret_err(e); };
+                    var pad: int = width - 1;
+                    if (pad > 0 and not flag_minus) { fmt_push_repeat([mut, bor]out, 32, pad); };
+                    out.push(value::to_u8(.bit_and(iv, 255)));
+                    if (pad > 0 and flag_minus) { fmt_push_repeat([mut, bor]out, 32, pad); };
+                } else if (spec == 100 or spec == 105) {
+                    var iv: int = fmt_check_int_val([bor]v, [bor]av, cur_arg + 1) || on(e) { return ret_err(e); };
+                    var[mut] sign: str = "";
+                    var[mut] digs: str = "";
+                    if (iv < 0) {
+                        sign = "-";
+                        if (iv == value::int_min()) {
+                            digs = "9223372036854775808";
+                        } else {
+                            digs = std::fmt::int_to_str(0 - iv);
+                        };
+                    } else {
+                        if (flag_plus) { sign = "+"; } else if (flag_space) { sign = " "; };
+                        digs = std::fmt::int_to_str(iv);
+                    };
+                    fmt_apply_int_pad([mut, bor]out, sign, "", digs, flag_minus, flag_zero, width, has_prec, prec);
+                } else if (spec == 117 or spec == 111 or spec == 120 or spec == 88) {
+                    var iv: int = fmt_check_int_val([bor]v, [bor]av, cur_arg + 1) || on(e) { return ret_err(e); };
+                    var[mut] rbase: int = 10;
+                    var[mut] upper: bol = false;
+                    var[mut] prefix: str = "";
+                    if (spec == 111) {
+                        rbase = 8;
+                        if (flag_hash and iv != 0) { prefix = "0"; };
+                    } else if (spec == 120) {
+                        rbase = 16;
+                        if (flag_hash and iv != 0) { prefix = "0x"; };
+                    } else if (spec == 88) {
+                        rbase = 16;
+                        upper = true;
+                        if (flag_hash and iv != 0) { prefix = "0X"; };
+                    };
+                    var digs: str = fmt_uint_base(iv, rbase, upper);
+                    fmt_apply_int_pad([mut, bor]out, "", prefix, digs, flag_minus, flag_zero, width, has_prec, prec);
+                } else if (spec == 102 or spec == 101 or spec == 69 or spec == 103 or spec == 71 or spec == 97 or spec == 65) {
+                    var fv_raw: flt = fmt_check_flt_val([bor]v, [bor]av, cur_arg + 1) || on(e) { return ret_err(e); };
+                    var[mut] fv: flt = fv_raw;
+                    if (v.functional) { fv = value::normalize_nan(fv_raw); };
+                    var upper: bol = spec == 69 or spec == 71 or spec == 65;
+                    var bits: int = .flt_bits(fv);
+                    var neg_bit: bol = .ushr(bits, 63) != 0;
+                    var[mut] sign: str = "";
+                    var[mut] body: str = "";
+                    var[mut] is_special: bol = false;
+                    if (fv != fv) {
+                        is_special = true;
+                        if (v.functional) {
+                            body = "nan";
+                            if (upper) { body = "NAN"; };
+                        } else {
+                            if (neg_bit) { sign = "-"; }
+                            else if (flag_plus) { sign = "+"; }
+                            else if (flag_space) { sign = " "; };
+                            body = "nan";
+                            if (upper) { body = "NAN"; };
+                        };
+                    } else if (fv == value::pos_inf() or fv == value::neg_inf()) {
+                        is_special = true;
+                        if (neg_bit) { sign = "-"; }
+                        else if (flag_plus) { sign = "+"; }
+                        else if (flag_space) { sign = " "; };
+                        body = "inf";
+                        if (upper) { body = "INF"; };
+                    } else {
+                        if (neg_bit) { sign = "-"; }
+                        else if (flag_plus) { sign = "+"; }
+                        else if (flag_space) { sign = " "; };
+                        var af: flt = .flt_abs(fv);
+                        var dp: int = 6;
+                        if (has_prec) { dp = prec; };
+                        if (spec == 102) {
+                            body = fmt_fixed_pos(af, dp, flag_hash);
+                        } else if (spec == 101 or spec == 69) {
+                            body = fmt_sci_pos(af, dp, upper, flag_hash);
+                        } else if (spec == 103 or spec == 71) {
+                            body = fmt_gen_pos(af, dp, upper, flag_hash);
+                        } else {
+                            body = fmt_hex_flt_pos(af, has_prec, prec, upper, flag_hash);
+                        };
+                    };
+                    var total_len: int = .len(sign) + .len(body);
+                    var pad: int = width - total_len;
+                    if (pad > 0 and not flag_minus and (not flag_zero or is_special)) {
+                        fmt_push_repeat([mut, bor]out, 32, pad);
+                    };
+                    value::bytes_push_str([mut, bor]out, sign);
+                    if (pad > 0 and not flag_minus and flag_zero and not is_special) {
+                        fmt_push_repeat([mut, bor]out, 48, pad);
+                    };
+                    value::bytes_push_str([mut, bor]out, body);
+                    if (pad > 0 and flag_minus) {
+                        fmt_push_repeat([mut, bor]out, 32, pad);
+                    };
+                } else if (spec == 115) {
+                    var has_mods: bol = has_flags or has_width or has_prec;
+                    var mm: value::Value = vm::get_meta_field([bor]v, [bor]av, value::MM_TOSTRING);
+                    if (not value::is_nil([bor]mm)) {
+                        var hm_i: int = 0;
+                        if (has_mods) { hm_i = 1; };
+                        var fm_i: int = 0;
+                        if (flag_minus) { fm_i = 1; };
+                        var hp_i: int = 0;
+                        if (has_prec) { hp_i = 1; };
+                        var[mut] mbase: int = 0;
+                        if (in_cont) {
+                            var top_i: int = .len(v.threads[tid].frames) - 1;
+                            mbase = v.threads[tid].frames[top_i].base;
+                            v.threads[tid].frames[top_i].cont_bytes = [mov]out;
+                            v.threads[tid].frames[top_i].cont_ints = { i, arg_i, hm_i, fm_i, width, hp_i, prec, cur_arg + 1 };
+                        } else {
+                            var fmt_sid: int = heap::intern_bytes(v, [mov]fmt);
+                            var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+                            mbase = .len(v.threads[tid].stack);
+                            var[mut] ffr: heap::CallFrame = heap::default_frame();
+                            ffr.kind = heap::FRAME_FORMAT_CONT;
+                            ffr.native_id = native_id;
+                            ffr.base = mbase;
+                            ffr.return_dest = ret_dest;
+                            ffr.expected_results = exp_ret;
+                            ffr.cont_val = value::Value::Str(fmt_sid);
+                            ffr.cont_list = [mov]args;
+                            ffr.cont_bytes = [mov]out;
+                            ffr.cont_ints = { i, arg_i, hm_i, fm_i, width, hp_i, prec, cur_arg + 1 };
+                            v.threads[tid].frames.push([mov]ffr);
+                        };
+                        var cargs: vec[value::Value] = { av };
+                        var _pc: int = vm::push_call_frame(v, tid, mm, [bor]cargs, mbase, 1, false) || on(e) {
+                            return ret_err(e);
+                        };
+                        return vm::NativeOutcome::PushedFrame;
+                    };
+                    var[mut] sb: vec[u8] = {};
+                    when([bor]av) {
+                        is(value::Value::Str(sid)) { sb = v.strings[sid].bytes; }
+                        * { sb = .str_bytes(vm::value_to_string_raw([bor]v, [bor]av)); }
+                    };
+                    var _as: int = fmt_append_s_bytes([mut, bor]out, [bor]sb, cur_arg + 1, has_mods, flag_minus, width, has_prec, prec) || on(e) {
+                        return ret_err(e);
+                    };
+                } else if (spec == 113) {
+                    var _q: int = fmt_quote_value([bor]v, [bor]av, [mut, bor]out) || on(e) { return ret_err(e); };
+                } else if (spec == 112) {
+                    if (v.functional) {
+                        return ret_err("format specifier '%p' is not allowed in functional mode");
+                    };
+                    var[mut] pstr: str = "(null)";
+                    when([bor]av) {
+                        is(value::Value::Table(id)) { pstr = "0x" + value::int_to_hex(id + 4096, false); }
+                        is(value::Value::Closure(id)) { pstr = "0x" + value::int_to_hex(id + 8192, false); }
+                        is(value::Value::Native(id)) { pstr = "0x" + value::int_to_hex(id + 12288, false); }
+                        is(value::Value::Thread(id)) { pstr = "0x" + value::int_to_hex(id + 16384, false); }
+                        is(value::Value::UserData(id)) { pstr = "0x" + value::int_to_hex(id + 20480, false); }
+                        is(value::Value::Str(id)) { pstr = "0x" + value::int_to_hex(id + 24576, false); }
+                        * {}
+                    };
+                    var pad: int = width - .len(pstr);
+                    if (pad > 0 and not flag_minus) { fmt_push_repeat([mut, bor]out, 32, pad); };
+                    value::bytes_push_str([mut, bor]out, pstr);
+                    if (pad > 0 and flag_minus) { fmt_push_repeat([mut, bor]out, 32, pad); };
+                } else {
+                    return ret_err("invalid conversion to 'format'");
+                };
+            };
+        };
+    };
+
+    var sid: int = heap::intern_bytes(v, [mov]out);
+    return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+};
+
+// Resume string.format after a __tostring metamethod call completes.
+pro resume_format_cont(v[mut, bor]: heap::Vm, tid: int, ret_dest: int): vm::NativeOutcome = {
+    var top_i: int = .len(v.threads[tid].frames) - 1;
+    var native_id: int = v.threads[tid].frames[top_i].native_id;
+    var exp_ret: int = v.threads[tid].frames[top_i].expected_results;
+    var mbase: int = v.threads[tid].frames[top_i].base;
+    var[mut] mres: value::Value = value::Value::Nil;
+    if (mbase < .len(v.threads[tid].stack)) {
+        mres = v.threads[tid].stack[mbase];
+    };
+    var[mut] sb: vec[u8] = {};
+    var[mut] ok_str: bol = false;
+    when([bor]mres) {
+        is(value::Value::Str(sid)) { sb = v.strings[sid].bytes; ok_str = true; }
+        * {}
+    };
+    if (not ok_str) {
+        return ret_err("'__tostring' must return a string");
+    };
+    var next_i: int = v.threads[tid].frames[top_i].cont_ints[0];
+    var next_arg_i: int = v.threads[tid].frames[top_i].cont_ints[1];
+    var has_mods: bol = v.threads[tid].frames[top_i].cont_ints[2] != 0;
+    var flag_minus: bol = v.threads[tid].frames[top_i].cont_ints[3] != 0;
+    var width: int = v.threads[tid].frames[top_i].cont_ints[4];
+    var has_prec: bol = v.threads[tid].frames[top_i].cont_ints[5] != 0;
+    var prec: int = v.threads[tid].frames[top_i].cont_ints[6];
+    var arg_num: int = v.threads[tid].frames[top_i].cont_ints[7];
+    var[mut] out: vec[u8] = v.threads[tid].frames[top_i].cont_bytes;
+    var _as: int = fmt_append_s_bytes([mut, bor]out, [bor]sb, arg_num, has_mods, flag_minus, width, has_prec, prec) || on(e) {
+        return ret_err(e);
+    };
+    var[mut] fmt_sid: int = 0;
+    when([bor]v.threads[tid].frames[top_i].cont_val) { is(value::Value::Str(sid)) { fmt_sid = sid; } * {} };
+    var fmt: vec[u8] = v.strings[fmt_sid].bytes;
+    var args: vec[value::Value] = v.threads[tid].frames[top_i].cont_list;
+    return str_format_run(v, tid, native_id, ret_dest, exp_ret, [mov]args, [mov]fmt, next_i, next_arg_i, [mov]out, true);
+};
+
+// string.format(fmt, ...)
+pro str_format_impl(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    native_id: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): vm::NativeOutcome = {
+    var fmt: vec[u8] = check_str_bytes_arg(v, tid, base, argc, 0, "format") || on(e) { return ret_err(e); };
+    var[mut] args: vec[value::Value] = {};
+    args.reserve(argc);
+    var[mut] k: int = 0;
+    while (k < argc) {
+        args.push(arg_at([bor]v, tid, base, argc, k));
+        k = k + 1;
+    };
+    var empty_out: vec[u8] = {};
+    return str_format_run(v, tid, native_id, ret_dest, exp_ret, [mov]args, [mov]fmt, 0, 1, [mov]empty_out, false);
+};

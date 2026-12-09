@@ -1,0 +1,348 @@
+// Lua 5.4 coroutine standard library.
+
+con CO_CREATE: int = 1;
+con CO_RESUME: int = 2;
+con CO_YIELD: int = 3;
+con CO_STATUS: int = 4;
+con CO_RUNNING: int = 5;
+con CO_ISYIELDABLE: int = 6;
+con CO_WRAP: int = 7;
+con CO_WRAP_CALL: int = 8;
+con CO_CLOSE: int = 9;
+con CO_CONTINUE: int = 10;
+con CO_YIELDTO: int = 11;
+
+pro[exp] load_coroutine(v[mut, bor]: heap::Vm): non = {
+    var ct: int = heap::table_new(v, 0, 14);
+    heap::register_native(v, ct, "create", NK_COROUTINE, CO_CREATE);
+    heap::register_native(v, ct, "resume", NK_COROUTINE, CO_RESUME);
+    heap::register_native(v, ct, "continue", NK_COROUTINE, CO_CONTINUE);
+    heap::register_native(v, ct, "yield", NK_COROUTINE, CO_YIELD);
+    heap::register_native(v, ct, "yieldto", NK_COROUTINE, CO_YIELDTO);
+    heap::register_native(v, ct, "status", NK_COROUTINE, CO_STATUS);
+    heap::register_native(v, ct, "running", NK_COROUTINE, CO_RUNNING);
+    heap::register_native(v, ct, "isyieldable", NK_COROUTINE, CO_ISYIELDABLE);
+    heap::register_native(v, ct, "wrap", NK_COROUTINE, CO_WRAP);
+    heap::register_native(v, ct, "close", NK_COROUTINE, CO_CLOSE);
+    heap::set_global_str(v, "coroutine", value::Value::Table(ct));
+    return;
+};
+
+fun check_thread_arg(v[bor]: heap::Vm, tid: int, base: int, argc: int, idx: int, fname: str): int / str = {
+    var av: value::Value = arg_at(v, tid, base, argc, idx);
+    when([bor]av) {
+        is(value::Value::Thread(co)) { return co; }
+        * { report "bad argument #" + std::fmt::int_to_str(idx + 1) + " to '" + fname + "' (thread expected, got " + value::type_name([bor]av) + ")"; }
+    };
+};
+
+// Shared resume logic for coroutine.resume and coroutine.wrap.
+pro do_resume(
+    v[mut, bor]: heap::Vm,
+    caller_tid: int,
+    co: int,
+    rargs[bor]: vec[value::Value],
+    ret_dest: int,
+    exp_ret: int,
+    is_wrap: bol,
+): vm::NativeOutcome = {
+    if (co == caller_tid or v.threads[co].status == heap::THREAD_RUNNING or v.threads[co].status == heap::THREAD_NORMAL) {
+        var msg: str = "cannot resume non-suspended coroutine";
+        if (is_wrap) { return ret_err(msg); };
+        var esid: int = heap::intern_str(v, msg);
+        return ret_two(v, caller_tid, ret_dest, value::Value::Bool(false), value::Value::Str(esid));
+    };
+    if (v.threads[co].status == heap::THREAD_DEAD) {
+        var msg: str = "cannot resume dead coroutine";
+        if (is_wrap) { return ret_err(msg); };
+        var esid: int = heap::intern_str(v, msg);
+        return ret_two(v, caller_tid, ret_dest, value::Value::Bool(false), value::Value::Str(esid));
+    };
+    var[mut] co_depth: int = 0;
+    var[mut] walk_t: int = caller_tid;
+    while (walk_t >= 0 and co_depth < 205) {
+        co_depth = co_depth + 1;
+        walk_t = v.threads[walk_t].caller_thread;
+    };
+    if (co_depth >= 200) {
+        var msg: str = "C stack overflow";
+        if (is_wrap) { return ret_err(msg); };
+        var esid: int = heap::intern_str(v, msg);
+        return ret_two(v, caller_tid, ret_dest, value::Value::Bool(false), value::Value::Str(esid));
+    };
+
+    // Replace caller's native frame with FRAME_RESUME_CONT.
+    var _pop: opt[heap::CallFrame] = v.threads[caller_tid].frames.pop();
+    var[mut] rfr: heap::CallFrame = heap::default_frame();
+    rfr.kind = heap::FRAME_RESUME_CONT;
+    rfr.return_dest = ret_dest;
+    rfr.expected_results = exp_ret;
+    if (is_wrap) { rfr.cont_a = 1; } else { rfr.cont_a = 0; };
+    rfr.cont_b = co;
+    v.threads[caller_tid].frames.push([mov]rfr);
+    v.threads[caller_tid].status = heap::THREAD_NORMAL;
+
+    v.threads[co].status = heap::THREAD_RUNNING;
+    v.threads[co].caller_thread = caller_tid;
+
+    if (.len(v.threads[co].frames) == 0) {
+        // First resume: initial function is stored at stack[0].
+        var entry_fn: value::Value = v.threads[co].stack[0];
+        v.threads[co].stack.clear();
+        var _p: int = vm::push_call_frame(v, co, entry_fn, rargs, 0, value::VAR_MULTI, false) || on(emsg) {
+            v.threads[co].status = heap::THREAD_DEAD;
+            v.threads[co].caller_thread = -1;
+            v.threads[caller_tid].status = heap::THREAD_RUNNING;
+            var _pop2: opt[heap::CallFrame] = v.threads[caller_tid].frames.pop();
+            if (is_wrap) { return ret_err(emsg); };
+            var esid: int = heap::intern_str(v, emsg);
+            var out: vec[value::Value] = { value::Value::Bool(false), value::Value::Str(esid) };
+            vm::deliver_results(v, caller_tid, [bor]out, ret_dest, exp_ret);
+            return vm::NativeOutcome::PushedFrame;
+        };
+    } else {
+        // Subsequent resume after yield: deliver rargs to the suspended yield call site!
+        var top_i: int = .len(v.threads[co].frames) - 1;
+        var y_ret_dest: int = v.threads[co].frames[top_i].cont_b;
+        var y_exp_ret: int = v.threads[co].frames[top_i].cont_c;
+        vm::deliver_results(v, co, rargs, y_ret_dest, y_exp_ret);
+    };
+    return vm::NativeOutcome::SwitchedThread(co);
+};
+
+pro call_coroutine(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    native_id: int,
+    tag: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): vm::NativeOutcome = {
+    when(tag) {
+        case(CO_CREATE) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'create' (function expected)"); };
+            var fn_v: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            when([bor]fn_v) {
+                is(value::Value::Closure(_)) {}
+                is(value::Value::Native(_)) {}
+                * { return ret_err("bad argument #1 to 'create' (function expected, got " + value::type_name([bor]fn_v) + ")"); }
+            };
+            var co: int = heap::thread_new(v, false);
+            v.threads[co].stack.push(fn_v);
+            return ret_one(v, tid, ret_dest, value::Value::Thread(co));
+        }
+        case(CO_WRAP) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'wrap' (function expected)"); };
+            var fn_v: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            when([bor]fn_v) {
+                is(value::Value::Closure(_)) {}
+                is(value::Value::Native(_)) {}
+                * { return ret_err("bad argument #1 to 'wrap' (function expected, got " + value::type_name([bor]fn_v) + ")"); }
+            };
+            var co: int = heap::thread_new(v, false);
+            v.threads[co].stack.push(fn_v);
+            var wrap_id: int = heap::native_new(v, NK_COROUTINE, CO_WRAP_CALL, "coroutine.wrap", { value::Value::Thread(co) });
+            return ret_one(v, tid, ret_dest, value::Value::Native(wrap_id));
+        }
+        case(CO_WRAP_CALL) {
+            var co_v: value::Value = v.callbacks[native_id].upvalues[0];
+            var[mut] co: int = -1;
+            when([bor]co_v) { is(value::Value::Thread(x)) { co = x; } * {} };
+            var[mut] rargs: vec[value::Value] = {};
+            var[mut] i: int = 0;
+            while (i < argc) {
+                rargs.push(v.threads[tid].stack[base + i]);
+                i = i + 1;
+            };
+            return do_resume(v, tid, co, [bor]rargs, ret_dest, exp_ret, true);
+        }
+        case(CO_RESUME) {
+            var co: int = check_thread_arg([bor]v, tid, base, argc, 0, "resume") || on(e) { return ret_err(e); };
+            var[mut] rargs: vec[value::Value] = {};
+            var[mut] i: int = 1;
+            while (i < argc) {
+                rargs.push(v.threads[tid].stack[base + i]);
+                i = i + 1;
+            };
+            return do_resume(v, tid, co, [bor]rargs, ret_dest, exp_ret, false);
+        }
+        case(CO_CONTINUE) {
+            var co: int = check_thread_arg([bor]v, tid, base, argc, 0, "continue") || on(e) { return ret_err(e); };
+            var[mut] rargs: vec[value::Value] = {};
+            var[mut] i: int = 1;
+            while (i < argc) {
+                rargs.push(v.threads[tid].stack[base + i]);
+                i = i + 1;
+            };
+            return do_resume(v, tid, co, [bor]rargs, ret_dest, exp_ret, true);
+        }
+        case(CO_YIELDTO) {
+            var target: int = check_thread_arg([bor]v, tid, base, argc, 0, "yieldto") || on(e) { return ret_err(e); };
+            if (v.threads[tid].is_main or v.threads[tid].caller_thread < 0) {
+                return ret_err("attempt to yield from outside a coroutine");
+            };
+            if (target == tid or v.threads[target].status != heap::THREAD_SUSPENDED) {
+                return ret_err("cannot yield to non-suspended coroutine");
+            };
+            var[mut] yargs: vec[value::Value] = {};
+            var[mut] i: int = 1;
+            while (i < argc) {
+                yargs.push(v.threads[tid].stack[base + i]);
+                i = i + 1;
+            };
+            // Save resume destination on current thread's frame beneath yieldto and suspend it.
+            var flen: int = .len(v.threads[tid].frames);
+            if (flen >= 2) {
+                v.threads[tid].frames[flen - 2].cont_b = ret_dest;
+                v.threads[tid].frames[flen - 2].cont_c = exp_ret;
+            };
+            var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+            var orig_caller: int = v.threads[tid].caller_thread;
+            v.threads[tid].status = heap::THREAD_SUSPENDED;
+            v.threads[tid].caller_thread = -1;
+
+            // Transfer control directly to `target`, inheriting `orig_caller`!
+            v.threads[target].status = heap::THREAD_RUNNING;
+            v.threads[target].caller_thread = orig_caller;
+            if (.len(v.threads[target].frames) == 0) {
+                var entry_fn: value::Value = v.threads[target].stack[0];
+                v.threads[target].stack.clear();
+                var _p: int = vm::push_call_frame(v, target, entry_fn, [bor]yargs, 0, value::VAR_MULTI, false) || on(emsg) {
+                    v.threads[target].status = heap::THREAD_DEAD;
+                    v.threads[target].caller_thread = -1;
+                    return ret_err(emsg);
+                };
+            } else {
+                var top_i: int = .len(v.threads[target].frames) - 1;
+                var y_ret_dest: int = v.threads[target].frames[top_i].cont_b;
+                var y_exp_ret: int = v.threads[target].frames[top_i].cont_c;
+                vm::deliver_results(v, target, [bor]yargs, y_ret_dest, y_exp_ret);
+            };
+            return vm::NativeOutcome::SwitchedThread(target);
+        }
+        case(CO_YIELD) {
+            if (v.threads[tid].is_main or v.threads[tid].caller_thread < 0) {
+                return ret_err("attempt to yield from outside a coroutine");
+            };
+            // Stash where resume arguments should be delivered on the caller frame beneath yield.
+            var flen: int = .len(v.threads[tid].frames);
+            if (flen >= 2) {
+                v.threads[tid].frames[flen - 2].cont_b = ret_dest;
+                v.threads[tid].frames[flen - 2].cont_c = exp_ret;
+            };
+            return vm::NativeOutcome::Yielded(argc);
+        }
+        case(CO_STATUS) {
+            var co: int = check_thread_arg([bor]v, tid, base, argc, 0, "status") || on(e) { return ret_err(e); };
+            var st: int = v.threads[co].status;
+            var[mut] label: str = "dead";
+            if (co == tid) { label = "running"; }
+            else if (st == heap::THREAD_SUSPENDED) { label = "suspended"; }
+            else if (st == heap::THREAD_NORMAL) { label = "normal"; }
+            else if (st == heap::THREAD_RUNNING) { label = "running"; };
+            var sid: int = heap::intern_str(v, label);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        case(CO_RUNNING) {
+            var is_main: bol = v.threads[tid].is_main;
+            return ret_two(v, tid, ret_dest, value::Value::Thread(tid), value::Value::Bool(is_main));
+        }
+        case(CO_ISYIELDABLE) {
+            var[mut] target: int = tid;
+            if (argc >= 1 and not value::is_nil([bor]v.threads[tid].stack[base])) {
+                target = check_thread_arg([bor]v, tid, base, argc, 0, "isyieldable") || on(e) { return ret_err(e); };
+            };
+            var can_y: bol = not v.threads[target].is_main;
+            return ret_one(v, tid, ret_dest, value::Value::Bool(can_y));
+        }
+        case(CO_CLOSE) {
+            var co: int = check_thread_arg([bor]v, tid, base, argc, 0, "close") || on(e) { return ret_err(e); };
+            var st: int = v.threads[co].status;
+            if (co == tid or st == heap::THREAD_RUNNING) {
+                return ret_err("cannot close a running coroutine");
+            };
+            if (st == heap::THREAD_NORMAL) {
+                return ret_err("cannot close a normal coroutine");
+            };
+            if (st == heap::THREAD_DEAD) {
+                var had_err: bol = v.threads[co].has_err;
+                var err_v: value::Value = v.threads[co].last_err.val;
+                var err_m: str = v.threads[co].last_err.msg;
+                v.threads[co].has_err = false;
+                heap::close_upvalues_from(v, co, 0);
+                if (vm::has_tbc_from([bor]v, co, 0)) {
+                    var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+                    var[mut] rfr: heap::CallFrame = heap::default_frame();
+                    rfr.kind = heap::FRAME_RESUME_CONT;
+                    rfr.return_dest = ret_dest;
+                    rfr.expected_results = exp_ret;
+                    rfr.cont_a = 0;
+                    rfr.cont_b = co;
+                    v.threads[tid].frames.push([mov]rfr);
+                    v.threads[tid].status = heap::THREAD_NORMAL;
+
+                    v.threads[co].frames.clear();
+                    v.threads[co].status = heap::THREAD_RUNNING;
+                    v.threads[co].caller_thread = tid;
+                    var[mut] cfr: heap::CallFrame = heap::default_frame();
+                    cfr.kind = heap::FRAME_CLOSE_CONT;
+                    cfr.base = 0;
+                    cfr.cont_a = 3;
+                    if (had_err) {
+                        cfr.cont_b = 1;
+                        cfr.cont_val = err_v;
+                        cfr.cont_str = err_m;
+                    } else {
+                        cfr.cont_b = 0;
+                        cfr.cont_val = value::Value::Nil;
+                        cfr.cont_str = "";
+                    };
+                    cfr.cont_list = {};
+                    v.threads[co].frames.push([mov]cfr);
+                    return vm::NativeOutcome::SwitchedThread(co);
+                };
+                v.threads[co].frames.clear();
+                v.threads[co].stack.clear();
+                if (had_err) {
+                    return ret_two(v, tid, ret_dest, value::Value::Bool(false), err_v);
+                };
+                return ret_one(v, tid, ret_dest, value::Value::Bool(true));
+            };
+            // Suspended coroutine: close open upvalues and run any TBC __close handlers on it.
+            heap::close_upvalues_from(v, co, 0);
+            if (vm::has_tbc_from([bor]v, co, 0)) {
+                // Schedule TBC close on `co` and switch to it via a resume-like continuation!
+                var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+                var[mut] rfr: heap::CallFrame = heap::default_frame();
+                rfr.kind = heap::FRAME_RESUME_CONT;
+                rfr.return_dest = ret_dest;
+                rfr.expected_results = exp_ret;
+                rfr.cont_a = 0;
+                rfr.cont_b = co;
+                v.threads[tid].frames.push([mov]rfr);
+                v.threads[tid].status = heap::THREAD_NORMAL;
+
+                v.threads[co].frames.clear();
+                v.threads[co].status = heap::THREAD_RUNNING;
+                v.threads[co].caller_thread = tid;
+                var[mut] cfr: heap::CallFrame = heap::default_frame();
+                cfr.kind = heap::FRAME_CLOSE_CONT;
+                cfr.base = 0;
+                cfr.cont_a = 3;
+                cfr.cont_b = 0;
+                cfr.cont_val = value::Value::Nil;
+                cfr.cont_str = "";
+                cfr.cont_list = {};
+                v.threads[co].frames.push([mov]cfr);
+                return vm::NativeOutcome::SwitchedThread(co);
+            };
+            v.threads[co].frames.clear();
+            v.threads[co].stack.clear();
+            v.threads[co].status = heap::THREAD_DEAD;
+            return ret_one(v, tid, ret_dest, value::Value::Bool(true));
+        }
+        * { return ret_err("unknown coroutine function"); }
+    };
+};

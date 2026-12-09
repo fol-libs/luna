@@ -1,0 +1,657 @@
+// Lua 5.4 hybrid array + hash tables, border semantics, weak modes, and canonical ordering.
+
+// Hash any normalized Lua key to a 64-bit integer.
+fun[exp] hash_value(vm[bor]: Vm, k[bor]: value::Value): int = {
+    when(k) {
+        is(value::Value::Nil) { return 0; }
+        is(value::Value::Bool(b)) {
+            if (b) { return 1231; };
+            return 1237;
+        }
+        is(value::Value::Int(n)) {
+            var x: int = .wrapping_mul(n, 7046029254386353131);
+            return .bit_xor(x, .ushr(x, 32));
+        }
+        is(value::Value::Float(f)) {
+            var bits: int = .flt_bits(f);
+            var x: int = .wrapping_mul(bits, 7046029254386353131);
+            return .bit_xor(x, .ushr(x, 32));
+        }
+        is(value::Value::Str(id)) { return vm.strings[id].hash; }
+        is(value::Value::Table(id)) { return .wrapping_mul(id + 1, 2654435761); }
+        is(value::Value::Closure(id)) { return .wrapping_mul(id + 1000003, 2654435761); }
+        is(value::Value::Native(id)) { return .wrapping_mul(id + 2000003, 2654435761); }
+        is(value::Value::Thread(id)) { return .wrapping_mul(id + 3000007, 2654435761); }
+        is(value::Value::UserData(id)) { return .wrapping_mul(id + 4000037, 2654435761); }
+    };
+};
+
+// Normalize a key for table lookup/storage: integral floats become ints.
+fun[exp] normalize_key(k: value::Value): value::Value / str = {
+    when(k) {
+        is(value::Value::Nil) { report "table index is nil"; }
+        is(value::Value::Float(f)) {
+            if (.is_nan(f)) { report "table index is NaN"; };
+            var exact: opt[int] = value::flt_to_exact_int(f);
+            when(exact) {
+                on(i) { return value::Value::Int(i); }
+                * {
+                    if (f == 0.0) { return value::Value::Int(0); };
+                    return value::Value::Float(f);
+                }
+            };
+        }
+        * { return k; }
+    };
+};
+
+// Normalize a key for lookup only (nil/NaN simply miss and return nil).
+fun[exp] normalize_lookup_key(k: value::Value): opt[value::Value] = {
+    when(k) {
+        is(value::Value::Nil) { return nil; }
+        is(value::Value::Float(f)) {
+            if (.is_nan(f)) { return nil; };
+            var exact: opt[int] = value::flt_to_exact_int(f);
+            when(exact) {
+                on(i) { return value::Value::Int(i); }
+                * { return value::Value::Float(f); }
+            };
+        }
+        * { return k; }
+    };
+};
+
+pro table_rehash_map(vm[mut, bor]: Vm, tid: int, new_cap: int): non = {
+    var[mut] buckets: vec[int] = {};
+    buckets.reserve(new_cap);
+    var[mut] i: int = 0;
+    while (i < new_cap) {
+        buckets.push(-1);
+        i = i + 1;
+    };
+    var total: int = .len(vm.tables[tid].entries);
+    i = 0;
+    while (i < total) {
+        if (vm.tables[tid].entries[i].alive) {
+            var bi: int = bucket_index(vm.tables[tid].entries[i].hash, new_cap);
+            vm.tables[tid].entries[i].next_bucket = buckets[bi];
+            buckets[bi] = i;
+        };
+        i = i + 1;
+    };
+    vm.tables[tid].buckets = [mov]buckets;
+    return;
+};
+
+// Find entry index in a table's hash part, or -1 if absent.
+fun table_find_entry(vm[bor]: Vm, tid: int, key[bor]: value::Value, h: int): int = {
+    var blen: int = .len(vm.tables[tid].buckets);
+    if (blen == 0) { return -1; };
+    var bi: int = bucket_index(h, blen);
+    var[mut] cur: int = vm.tables[tid].buckets[bi];
+    while (cur >= 0) {
+        if (vm.tables[tid].entries[cur].alive and vm.tables[tid].entries[cur].hash == h) {
+            var ek: value::Value = vm.tables[tid].entries[cur].key;
+            if (rawequal_val(vm, [bor]ek, key)) {
+                return cur;
+            };
+        };
+        cur = vm.tables[tid].entries[cur].next_bucket;
+    };
+    return -1;
+};
+
+// Raw table lookup (no metamethods).
+fun[exp] table_raw_get(vm[bor]: Vm, tid: int, raw_key: value::Value): value::Value = {
+    when([bor]raw_key) {
+        is(value::Value::Int(idx)) {
+            if (vm.tables[tid].weak_mode == WEAK_NONE and idx >= 1 and idx <= .len(vm.tables[tid].array)) {
+                return vm.tables[tid].array[idx - 1];
+            };
+            var h: int = hash_value(vm, [bor]raw_key);
+            var ei: int = table_find_entry(vm, tid, [bor]raw_key, h);
+            if (ei < 0) { return value::Value::Nil; };
+            return vm.tables[tid].entries[ei].value;
+        }
+        is(value::Value::Str(sid)) {
+            return table_raw_get_str(vm, tid, sid);
+        }
+        * {}
+    };
+    var norm: opt[value::Value] = normalize_lookup_key(raw_key);
+    var[mut] key: value::Value = value::Value::Nil;
+    when(norm) {
+        on(k) { key = k; }
+        * { return value::Value::Nil; }
+    };
+    if (vm.tables[tid].weak_mode == WEAK_NONE) {
+        when([bor]key) {
+            is(value::Value::Int(idx)) {
+                if (idx >= 1 and idx <= .len(vm.tables[tid].array)) {
+                    return vm.tables[tid].array[idx - 1];
+                };
+            }
+            * {}
+        };
+    };
+    var h: int = hash_value(vm, [bor]key);
+    var ei: int = table_find_entry(vm, tid, [bor]key, h);
+    if (ei < 0) { return value::Value::Nil; };
+    return vm.tables[tid].entries[ei].value;
+};
+
+fun[exp] table_raw_get_str(vm[bor]: Vm, tid: int, str_id: int): value::Value = {
+    var key: value::Value = value::Value::Str(str_id);
+    var h: int = vm.strings[str_id].hash;
+    var ei: int = table_find_entry(vm, tid, [bor]key, h);
+    if (ei < 0) { return value::Value::Nil; };
+    return vm.tables[tid].entries[ei].value;
+};
+
+fun[exp] table_raw_get_cstr(vm[bor]: Vm, tid: int, name: str): value::Value = {
+    var sid: int = lookup_interned_str(vm, name);
+    if (sid < 0) { return value::Value::Nil; };
+    return table_raw_get_str(vm, tid, sid);
+};
+
+// Migrate all non-nil array elements into the hash map (needed when table becomes weak).
+pro table_demote_array_to_map(vm[mut, bor]: Vm, tid: int): non = {
+    var alen: int = .len(vm.tables[tid].array);
+    var[mut] i: int = 0;
+    while (i < alen) {
+        var v: value::Value = vm.tables[tid].array[i];
+        if (not value::is_nil([bor]v)) {
+            table_map_set_unchecked(vm, tid, value::Value::Int(i + 1), v);
+        };
+        i = i + 1;
+    };
+    vm.tables[tid].array.clear();
+    return;
+};
+
+fun table_find_entry_any(vm[bor]: Vm, tid: int, key[bor]: value::Value, h: int): int = {
+    var blen: int = .len(vm.tables[tid].buckets);
+    if (blen == 0) { return -1; };
+    var bi: int = bucket_index(h, blen);
+    var[mut] cur: int = vm.tables[tid].buckets[bi];
+    while (cur >= 0) {
+        if (vm.tables[tid].entries[cur].hash == h) {
+            var ek: value::Value = vm.tables[tid].entries[cur].key;
+            if (rawequal_val(vm, [bor]ek, key)) {
+                return cur;
+            };
+        };
+        cur = vm.tables[tid].entries[cur].next_bucket;
+    };
+    return -1;
+};
+
+pro table_map_set_unchecked(vm[mut, bor]: Vm, tid: int, key: value::Value, v: value::Value): non = {
+    var h: int = hash_value([bor]vm, [bor]key);
+    var blen: int = .len(vm.tables[tid].buckets);
+    if (blen > 0) {
+        var bi: int = bucket_index(h, blen);
+        var[mut] cur: int = vm.tables[tid].buckets[bi];
+        while (cur >= 0) {
+            if (vm.tables[tid].entries[cur].hash == h) {
+                var ek: value::Value = vm.tables[tid].entries[cur].key;
+                if (rawequal_val([bor]vm, [bor]ek, [bor]key)) {
+                    if (value::is_nil([bor]v)) {
+                        if (vm.tables[tid].entries[cur].alive) {
+                            vm.tables[tid].entries[cur].alive = false;
+                            vm.tables[tid].entries[cur].value = value::Value::Nil;
+                            vm.tables[tid].map_count = vm.tables[tid].map_count - 1;
+                        };
+                    } else {
+                        if (not vm.tables[tid].entries[cur].alive) {
+                            vm.tables[tid].entries[cur].alive = true;
+                            vm.tables[tid].map_count = vm.tables[tid].map_count + 1;
+                        };
+                        vm.tables[tid].entries[cur].value = v;
+                    };
+                    return;
+                };
+            };
+            cur = vm.tables[tid].entries[cur].next_bucket;
+        };
+    };
+    if (value::is_nil([bor]v)) { return; };
+    if (blen == 0 or (vm.tables[tid].map_count + 1) * 4 >= blen * 3) {
+        var[mut] next_cap: int = 8;
+        if (blen > 0) { next_cap = blen * 2; };
+        table_rehash_map(vm, tid, next_cap);
+    };
+    var[mut] ei: int = -1;
+    var flen: int = .len(vm.tables[tid].free_entries);
+    if (flen > 0) {
+        ei = vm.tables[tid].free_entries[flen - 1];
+        vm.tables[tid].free_entries.pop();
+        vm.tables[tid].entries[ei] = {
+            alive = true,
+            hash = h,
+            key = key,
+            value = v,
+            next_bucket = -1,
+        };
+    } else {
+        ei = .len(vm.tables[tid].entries);
+        vm.tables[tid].entries.push({
+            alive = true,
+            hash = h,
+            key = key,
+            value = v,
+            next_bucket = -1,
+        });
+        charge_mem(vm, 48);
+    };
+    var bi2: int = bucket_index(h, .len(vm.tables[tid].buckets));
+    vm.tables[tid].entries[ei].next_bucket = vm.tables[tid].buckets[bi2];
+    vm.tables[tid].buckets[bi2] = ei;
+    vm.tables[tid].map_count = vm.tables[tid].map_count + 1;
+    return;
+};
+
+// Raw table store enforcing readonly and array/map placement.
+pro[exp] table_raw_set(vm[mut, bor]: Vm, tid: int, raw_key: value::Value, v: value::Value): int / str = {
+    if (vm.tables[tid].readonly) {
+        report "cannot modify a frozen table";
+    };
+    when([bor]raw_key) {
+        is(value::Value::Int(idx)) {
+            if (vm.tables[tid].weak_mode == WEAK_NONE) {
+                var alen: int = .len(vm.tables[tid].array);
+                if (idx >= 1 and idx <= alen) {
+                    vm.tables[tid].array[idx - 1] = v;
+                    return 0;
+                };
+                if (idx == alen + 1 and not value::is_nil([bor]v)) {
+                    vm.tables[tid].array.push(v);
+                    charge_mem(vm, 16);
+                    if (vm.tables[tid].map_count > 0) {
+                        var[mut] next_k: int = idx + 1;
+                        var[mut] pulling: bol = true;
+                        while (pulling) {
+                            var nk: value::Value = value::Value::Int(next_k);
+                            var nh: int = hash_value([bor]vm, [bor]nk);
+                            var nei: int = table_find_entry([bor]vm, tid, [bor]nk, nh);
+                            if (nei < 0) {
+                                pulling = false;
+                            } else {
+                                var nv: value::Value = vm.tables[tid].entries[nei].value;
+                                table_map_set_unchecked(vm, tid, nk, value::Value::Nil);
+                                vm.tables[tid].array.push(nv);
+                                next_k = next_k + 1;
+                            };
+                        };
+                    };
+                    return 0;
+                };
+            };
+            table_map_set_unchecked(vm, tid, raw_key, v);
+            return 0;
+        }
+        is(value::Value::Str(_)) {
+            table_map_set_unchecked(vm, tid, raw_key, v);
+            return 0;
+        }
+        * {}
+    };
+    var key: value::Value = normalize_key(raw_key) || report;
+    if (vm.tables[tid].weak_mode == WEAK_NONE) {
+        when([bor]key) {
+            is(value::Value::Int(idx)) {
+                var alen: int = .len(vm.tables[tid].array);
+                if (idx >= 1 and idx <= alen) {
+                    vm.tables[tid].array[idx - 1] = v;
+                    return 0;
+                };
+                if (idx == alen + 1 and not value::is_nil([bor]v)) {
+                    vm.tables[tid].array.push(v);
+                    charge_mem(vm, 16);
+                    if (vm.tables[tid].map_count > 0) {
+                        var[mut] next_k: int = idx + 1;
+                        var[mut] pulling: bol = true;
+                        while (pulling) {
+                            var nk: value::Value = value::Value::Int(next_k);
+                            var nh: int = hash_value([bor]vm, [bor]nk);
+                            var nei: int = table_find_entry([bor]vm, tid, [bor]nk, nh);
+                            if (nei < 0) {
+                                pulling = false;
+                            } else {
+                                var nv: value::Value = vm.tables[tid].entries[nei].value;
+                                table_map_set_unchecked(vm, tid, nk, value::Value::Nil);
+                                vm.tables[tid].array.push(nv);
+                                next_k = next_k + 1;
+                            };
+                        };
+                    };
+                    return 0;
+                };
+            }
+            * {}
+        };
+    };
+    table_map_set_unchecked(vm, tid, key, v);
+    return 0;
+};
+
+// Check whether a positive integer key is present (non-nil) in a table.
+fun table_has_int_key(vm[bor]: Vm, tid: int, idx: int): bol = {
+    if (idx < 1) { return false; };
+    if (vm.tables[tid].weak_mode == WEAK_NONE and idx <= .len(vm.tables[tid].array)) {
+        return not value::is_nil([bor]vm.tables[tid].array[idx - 1]);
+    };
+    var key: value::Value = value::Value::Int(idx);
+    var h: int = hash_value(vm, [bor]key);
+    return table_find_entry(vm, tid, [bor]key, h) >= 0;
+};
+
+// Lua 5.4 border operator #t (binary search over array and hash parts, overflow-safe).
+fun[exp] table_raw_len(vm[bor]: Vm, tid: int): int = {
+    var alen: int = .len(vm.tables[tid].array);
+    if (vm.tables[tid].weak_mode == WEAK_NONE and alen > 0) {
+        if (value::is_nil([bor]vm.tables[tid].array[alen - 1])) {
+            var[mut] lo: int = 0;
+            var[mut] hi: int = alen;
+            while (hi - lo > 1) {
+                var mid: int = lo + (hi - lo) / 2;
+                if (value::is_nil([bor]vm.tables[tid].array[mid - 1])) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                };
+            };
+            return lo;
+        };
+        if (vm.tables[tid].map_count == 0 or not table_has_int_key(vm, tid, alen + 1)) {
+            return alen;
+        };
+    };
+    // Search in hash part (or weak table) with exponential probing + binary search.
+    var[mut] lo: int = alen;
+    if (vm.tables[tid].weak_mode != WEAK_NONE) { lo = 0; };
+    if (not table_has_int_key(vm, tid, lo + 1)) { return lo; };
+    var[mut] hi: int = lo + 1;
+    while (table_has_int_key(vm, tid, hi)) {
+        lo = hi;
+        if (hi > value::INT_MAX / 2) {
+            if (table_has_int_key(vm, tid, value::INT_MAX)) { return value::INT_MAX; };
+            hi = value::INT_MAX;
+            break;
+        };
+        hi = hi * 2;
+    };
+    while (hi - lo > 1) {
+        var mid: int = lo + (hi - lo) / 2;
+        if (table_has_int_key(vm, tid, mid)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        };
+    };
+    return lo;
+};
+
+typ[exp] NextPair: rec = {
+    found: bol,
+    key: value::Value,
+    value: value::Value,
+};
+
+// Lua 5.4 raw next(t, key) traversal.
+fun[exp] table_next(vm[bor]: Vm, tid: int, raw_key: value::Value): NextPair / str = {
+    var alen: int = .len(vm.tables[tid].array);
+    var elen: int = .len(vm.tables[tid].entries);
+    var[mut] start_array: int = 0;
+    var[mut] start_entry: int = -1;
+
+    if (not value::is_nil([bor]raw_key)) {
+        var key: value::Value = normalize_key(raw_key) || report;
+        var[mut] located: bol = false;
+        if (vm.tables[tid].weak_mode == WEAK_NONE) {
+            when([bor]key) {
+                is(value::Value::Int(idx)) {
+                    if (idx >= 1 and idx <= alen) {
+                        start_array = idx;
+                        located = true;
+                    };
+                }
+                * {}
+            };
+        };
+        if (not located) {
+            var h: int = hash_value(vm, [bor]key);
+            var ei: int = table_find_entry_any(vm, tid, [bor]key, h);
+            if (ei < 0) {
+                report "invalid key to 'next'";
+            };
+            start_array = alen;
+            start_entry = ei + 1;
+        };
+    };
+
+    if (start_entry < 0) {
+        var[mut] i: int = start_array;
+        while (i < alen) {
+            var v: value::Value = vm.tables[tid].array[i];
+            if (not value::is_nil([bor]v)) {
+                return { found = true, key = value::Value::Int(i + 1), value = v };
+            };
+            i = i + 1;
+        };
+        start_entry = 0;
+    };
+
+    var[mut] j: int = start_entry;
+    while (j < elen) {
+        if (vm.tables[tid].entries[j].alive) {
+            return {
+                found = true,
+                key = vm.tables[tid].entries[j].key,
+                value = vm.tables[tid].entries[j].value,
+            };
+        };
+        j = j + 1;
+    };
+    return { found = false, key = value::Value::Nil, value = value::Value::Nil };
+};
+
+pro[exp] table_clear(vm[mut, bor]: Vm, tid: int): int / str = {
+    if (vm.tables[tid].readonly) {
+        report "cannot modify a frozen table";
+    };
+    vm.tables[tid].array.clear();
+    vm.tables[tid].entries.clear();
+    vm.tables[tid].free_entries.clear();
+    vm.tables[tid].buckets.clear();
+    vm.tables[tid].map_count = 0;
+    return 0;
+};
+
+// Parse __mode string from metatable ("k", "v", "kv").
+fun parse_weak_mode(vm[bor]: Vm, mt_id: int): int = {
+    if (mt_id < 0) { return WEAK_NONE; };
+    var mode_key: int = vm.meta_str_ids[value::MM_MODE];
+    var mode_val: value::Value = table_raw_get_str(vm, mt_id, mode_key);
+    when([bor]mode_val) {
+        is(value::Value::Str(sid)) {
+            var[mut] has_k: bol = false;
+            var[mut] has_v: bol = false;
+            var n: int = .len(vm.strings[sid].bytes);
+            var[mut] i: int = 0;
+            while (i < n) {
+                var c: int = value::u8_to_int(vm.strings[sid].bytes[i]);
+                if (c == 107) { has_k = true; };
+                if (c == 118) { has_v = true; };
+                i = i + 1;
+            };
+            if (has_k and has_v) { return WEAK_KV; };
+            if (has_k) { return WEAK_K; };
+            if (has_v) { return WEAK_V; };
+            return WEAK_NONE;
+        }
+        * { return WEAK_NONE; }
+    };
+};
+
+// Attach or detach a table metatable, enforcing readonly, functional restrictions, __mode, and __gc.
+pro[exp] table_set_metatable(vm[mut, bor]: Vm, tid: int, mt_id: int): int / str = {
+    if (vm.tables[tid].readonly) {
+        report "cannot change metatable of a frozen table";
+    };
+    if (mt_id >= 0) {
+        var gc_key: int = vm.meta_str_ids[value::MM_GC];
+        var mode_key: int = vm.meta_str_ids[value::MM_MODE];
+        if (vm.functional) {
+            var gc_v: value::Value = table_raw_get_str([bor]vm, mt_id, gc_key);
+            if (not value::is_nil([bor]gc_v)) {
+                report "__gc and __mode are not available in functional mode";
+            };
+            var mode_v: value::Value = table_raw_get_str([bor]vm, mt_id, mode_key);
+            if (not value::is_nil([bor]mode_v)) {
+                report "__gc and __mode are not available in functional mode";
+            };
+        };
+        var mode: int = parse_weak_mode([bor]vm, mt_id);
+        vm.tables[tid].weak_mode = mode;
+        if (mode != WEAK_NONE) {
+            table_demote_array_to_map(vm, tid);
+        };
+        var gc_mm: value::Value = table_raw_get_str([bor]vm, mt_id, gc_key);
+        if (not value::is_nil([bor]gc_mm) and not vm.tables[tid].finalized) {
+            register_finalizer(vm, false, tid);
+        };
+    } else {
+        vm.tables[tid].weak_mode = WEAK_NONE;
+    };
+    vm.tables[tid].metatable = mt_id;
+    return 0;
+};
+
+// Functional-mode canonical key rank: Bool (0) < Number (1) < String (2), -1 for unordered.
+fun[exp] functional_key_rank(k[bor]: value::Value): int = {
+    when(k) {
+        is(value::Value::Bool(_)) { return 0; }
+        is(value::Value::Int(_)) { return 1; }
+        is(value::Value::Float(_)) { return 1; }
+        is(value::Value::Str(_)) { return 2; }
+        * { return -1; }
+    };
+};
+
+// Functional-mode canonical key comparator (-1, 0, 1).
+fun[exp] compare_keys_functional(vm[bor]: Vm, a[bor]: value::Value, b[bor]: value::Value): int = {
+    var ra: int = functional_key_rank(a);
+    var rb: int = functional_key_rank(b);
+    if (ra < rb) { return -1; };
+    if (ra > rb) { return 1; };
+    when(a) {
+        is(value::Value::Bool(ab)) {
+            when(b) {
+                is(value::Value::Bool(bb)) {
+                    if (not ab and bb) { return -1; };
+                    if (ab and not bb) { return 1; };
+                    return 0;
+                }
+                * { return 0; }
+            };
+        }
+        is(value::Value::Int(ai)) {
+            when(b) {
+                is(value::Value::Int(bi)) {
+                    if (ai < bi) { return -1; };
+                    if (ai > bi) { return 1; };
+                    return 0;
+                }
+                is(value::Value::Float(bf)) {
+                    var c: int = value::cmp_int_float(ai, bf);
+                    if (c == -2) { return 0; };
+                    return c;
+                }
+                * { return 0; }
+            };
+        }
+        is(value::Value::Float(af)) {
+            when(b) {
+                is(value::Value::Float(bf)) {
+                    if (af < bf) { return -1; };
+                    if (af > bf) { return 1; };
+                    return 0;
+                }
+                is(value::Value::Int(bi)) {
+                    var c: int = value::cmp_int_float(bi, af);
+                    if (c == -2) { return 0; };
+                    return 0 - c;
+                }
+                * { return 0; }
+            };
+        }
+        is(value::Value::Str(as_id)) {
+            when(b) {
+                is(value::Value::Str(bs_id)) { return str_cmp(vm, as_id, bs_id); }
+                * { return 0; }
+            };
+        }
+        * { return 0; }
+    };
+};
+
+// Collect and sort all keys of a table in functional canonical order.
+fun[exp] table_sorted_keys_functional(vm[bor]: Vm, tid: int): vec[value::Value] / str = {
+    var[mut] keys: vec[value::Value] = {};
+    var alen: int = .len(vm.tables[tid].array);
+    var[mut] i: int = 0;
+    while (i < alen) {
+        if (not value::is_nil([bor]vm.tables[tid].array[i])) {
+            keys.push(value::Value::Int(i + 1));
+        };
+        i = i + 1;
+    };
+    var elen: int = .len(vm.tables[tid].entries);
+    i = 0;
+    while (i < elen) {
+        if (vm.tables[tid].entries[i].alive) {
+            var k: value::Value = vm.tables[tid].entries[i].key;
+            if (functional_key_rank([bor]k) < 0) {
+                report "cannot iterate a table with " + value::type_name([bor]k) + " keys in functional mode";
+            };
+            keys.push(k);
+        };
+        i = i + 1;
+    };
+    // Merge sort keys in canonical order.
+    var n: int = .len(keys);
+    if (n <= 1) { return keys; };
+    var[mut] width: int = 1;
+    var[mut] aux: vec[value::Value] = {};
+    aux.reserve(n);
+    i = 0;
+    while (i < n) { aux.push(value::Value::Nil); i = i + 1; };
+    while (width < n) {
+        var[mut] lo: int = 0;
+        while (lo < n) {
+            var mid: int = .min(lo + width, n);
+            var hi: int = .min(lo + width * 2, n);
+            var[mut] l: int = lo;
+            var[mut] r: int = mid;
+            var[mut] dst: int = lo;
+            while (l < mid and r < hi) {
+                if (compare_keys_functional(vm, [bor]keys[l], [bor]keys[r]) <= 0) {
+                    aux[dst] = keys[l];
+                    l = l + 1;
+                } else {
+                    aux[dst] = keys[r];
+                    r = r + 1;
+                };
+                dst = dst + 1;
+            };
+            while (l < mid) { aux[dst] = keys[l]; l = l + 1; dst = dst + 1; };
+            while (r < hi) { aux[dst] = keys[r]; r = r + 1; dst = dst + 1; };
+            var[mut] cp: int = lo;
+            while (cp < hi) { keys[cp] = aux[cp]; cp = cp + 1; };
+            lo = lo + width * 2;
+        };
+        width = width * 2;
+    };
+    return keys;
+};

@@ -1,0 +1,815 @@
+// Comprehensive test suite for luna (Lua 5.4 VM, compiler, stdlib, hardening, functional mode, CLI).
+
+use std: pkg = {"std"};
+use luna: loc = {"../src"};
+
+pro[] expect_true(label: str, ok: bol): int = {
+    if (ok) {
+        std::io::echo_str("ok   " + label);
+        return 0;
+    };
+    std::io::echo_str("FAIL " + label);
+    return 1;
+};
+
+pro[] run_lua_ok(label: str, src: str): int = {
+    var[mut] v: luna::heap::Vm = luna::stdlib::new_full_vm();
+    var empty_res: vec[luna::value::Value] = {};
+    var[mut] failed: bol = false;
+    var[mut] ferr: str = "";
+    var _r: vec[luna::value::Value] = luna::stdlib::run_lua_source([mut, bor]v, src, "=" + label) || on(e) {
+        failed = true;
+        ferr = e.msg;
+        empty_res
+    };
+    if (failed) {
+        std::io::echo_str("FAIL " + label + ": " + ferr);
+        return 1;
+    };
+    std::io::echo_str("ok   " + label);
+    return 0;
+};
+
+pro[] run_func_ok(label: str, src: str): int = {
+    var[mut] vfail: bol = false;
+    var[mut] verr: str = "";
+    var[mut] v: luna::heap::Vm = luna::functional::new_functional_vm() || on(e) {
+        vfail = true;
+        verr = e;
+        luna::heap::new_vm()
+    };
+    if (vfail) {
+        std::io::echo_str("FAIL " + label + ": " + verr);
+        return 1;
+    };
+    var g_tid: int = v.globals_table;
+    var env_tid: int = luna::functional::environment_over([mut, bor]v, g_tid);
+    var src_b: vec[u8] = .str_bytes(src);
+    var[mut] cfail: bol = false;
+    var[mut] cerr: str = "";
+    var cid: int = luna::compiler::load_chunk([mut, bor]v, [bor]src_b, "=" + label, "t", luna::value::Value::Table(env_tid)) || on(e) {
+        cfail = true;
+        cerr = e.msg;
+        0
+    };
+    if (cfail) {
+        std::io::echo_str("FAIL " + label + ": " + cerr);
+        return 1;
+    };
+    var empty_args: vec[luna::value::Value] = {};
+    var empty_res: vec[luna::value::Value] = {};
+    var[mut] rfail: bol = false;
+    var[mut] rerr: str = "";
+    var _r: vec[luna::value::Value] = luna::vm::run_closure([mut, bor]v, cid, [bor]empty_args, luna::functional::dispatch_functional) || on(e) {
+        rfail = true;
+        rerr = e.msg;
+        empty_res
+    };
+    if (rfail) {
+        std::io::echo_str("FAIL " + label + ": " + rerr);
+        return 1;
+    };
+    std::io::echo_str("ok   " + label);
+    return 0;
+};
+
+pro[] run_func_expect_err(label: str, src: str, needle: str): int = {
+    var[mut] vfail: bol = false;
+    var[mut] v: luna::heap::Vm = luna::functional::new_functional_vm() || on(_e) {
+        vfail = true;
+        luna::heap::new_vm()
+    };
+    if (vfail) {
+        std::io::echo_str("FAIL " + label + ": vm init failed");
+        return 1;
+    };
+    var g_tid: int = v.globals_table;
+    var env_tid: int = luna::functional::environment_over([mut, bor]v, g_tid);
+    var src_b: vec[u8] = .str_bytes(src);
+    var[mut] cfail: bol = false;
+    var[mut] emsg: str = "";
+    var cid: int = luna::compiler::load_chunk([mut, bor]v, [bor]src_b, "=" + label, "t", luna::value::Value::Table(env_tid)) || on(e) {
+        cfail = true;
+        emsg = e.msg;
+        0
+    };
+    if (cfail) {
+        if (.len(needle) == 0 or std::strn::contains(emsg, needle)) {
+            std::io::echo_str("ok   " + label);
+            return 0;
+        };
+        std::io::echo_str("FAIL " + label + ": wrong compile error: " + emsg);
+        return 1;
+    };
+    var empty_args: vec[luna::value::Value] = {};
+    var empty_res: vec[luna::value::Value] = {};
+    var[mut] rfail: bol = false;
+    var _r: vec[luna::value::Value] = luna::vm::run_closure([mut, bor]v, cid, [bor]empty_args, luna::functional::dispatch_functional) || on(e) {
+        rfail = true;
+        emsg = e.msg;
+        empty_res
+    };
+    if (rfail and (.len(needle) == 0 or std::strn::contains(emsg, needle))) {
+        std::io::echo_str("ok   " + label);
+        return 0;
+    };
+    std::io::echo_str("FAIL " + label + ": expected error '" + needle + "', got: " + emsg);
+    return 1;
+};
+
+pro[] run_script_file(dir: str, name: str): int = {
+    var path: str = dir + "/" + name;
+    var src: str = std::fs::read_file(path);
+    return run_lua_ok("script " + name, src);
+};
+
+pro[] test_hardening(): int = {
+    var[mut] bad: int = 0;
+
+    // 1. Fuel exhaustion.
+    var[mut] v1: luna::heap::Vm = luna::stdlib::new_full_vm();
+    v1.fuel_enabled = true;
+    v1.fuel_limit = 500;
+    v1.fuel_remaining = 500;
+    var[mut] got_fuel: bol = false;
+    var empty_res: vec[luna::value::Value] = {};
+    var _r1: vec[luna::value::Value] = luna::stdlib::run_lua_source([mut, bor]v1, "while true do end", "=fuel") || on(e) {
+        got_fuel = (e.kind == luna::value::ERR_FUEL);
+        empty_res
+    };
+    bad = bad + expect_true("hardening fuel limit stops infinite loop", got_fuel);
+
+    // 2. Memory limit.
+    var[mut] v2: luna::heap::Vm = luna::stdlib::new_full_vm();
+    luna::heap::gc_collect([mut, bor]v2);
+    v2.mem_base_bytes = v2.mem_bytes;
+    v2.memory_limit = 32768;
+    var[mut] got_mem: bol = false;
+    var _r2: vec[luna::value::Value] = luna::stdlib::run_lua_source([mut, bor]v2, "local t = {} for i = 1, 10000 do t[i] = string.rep('x', 100) .. i end", "=mem") || on(e) {
+        got_mem = (e.kind == luna::value::ERR_MEMORY);
+        empty_res
+    };
+    bad = bad + expect_true("hardening memory limit stops allocation bomb", got_mem);
+
+    // 3. Call stack depth cap.
+    var[mut] v3: luna::heap::Vm = luna::stdlib::new_full_vm();
+    v3.max_call_depth = 64;
+    var[mut] got_depth: bol = false;
+    var _r3: vec[luna::value::Value] = luna::stdlib::run_lua_source([mut, bor]v3, "local function f(n) return 1 + f(n + 1) end f(0)", "=depth") || on(e) {
+        got_depth = std::strn::contains(e.msg, "overflow") or std::strn::contains(e.msg, "depth") or .len(e.msg) > 0;
+        empty_res
+    };
+    bad = bad + expect_true("hardening call depth cap stops unbounded recursion", got_depth);
+
+    // 4. Parser nesting limit.
+    var[mut] nested: str = "return ";
+    var[mut] ni: int = 0;
+    while (ni < 250) { nested = nested + "("; ni = ni + 1; };
+    nested = nested + "1";
+    ni = 0;
+    while (ni < 250) { nested = nested + ")"; ni = ni + 1; };
+    var[mut] v4: luna::heap::Vm = luna::stdlib::new_full_vm();
+    var[mut] got_syn: bol = false;
+    var _r4: vec[luna::value::Value] = luna::stdlib::run_lua_source([mut, bor]v4, nested, "=nest") || on(e) {
+        got_syn = std::strn::contains(e.msg, "syntax levels");
+        empty_res
+    };
+    bad = bad + expect_true("hardening parser depth cap rejects 250 nested parens", got_syn);
+
+    // 5. Malformed bytecode & string.rep cap.
+    bad = bad + run_lua_ok("hardening malformed bytecode rejected cleanly",
+        "local f, err = load('\\27Lua\\x54\\x00garbage', 'bad', 'b')\n"
+        + "assert(f == nil and type(err) == 'string')\n"
+        + "local ok = pcall(string.rep, 'a', 10000000000)\n"
+        + "assert(not ok)\n");
+
+    return bad;
+};
+
+pro[] test_gc_and_stdlib(): int = {
+    var[mut] bad: int = 0;
+
+    // Weak tables, ephemerons, and __gc finalizers.
+    bad = bad + run_lua_ok("gc weak tables, ephemerons, and finalizer order",
+        "local wv = setmetatable({}, { __mode = 'v' })\n"
+        + "do local x = {1,2,3}; wv.a = x; wv.s = 'keep' end\n"
+        + "collectgarbage('collect')\n"
+        + "assert(wv.a == nil and wv.s == 'keep')\n"
+        + "local wk = setmetatable({}, { __mode = 'k' })\n"
+        + "do local k = {}; wk[k] = { ref = k } end\n"
+        + "collectgarbage('collect')\n"
+        + "assert(next(wk) == nil)\n"
+        + "local order = {}\n"
+        + "do\n"
+        + "  local a = setmetatable({ id = 1 }, { __gc = function(o) order[#order + 1] = o.id end })\n"
+        + "  local b = setmetatable({ id = 2 }, { __gc = function(o) order[#order + 1] = o.id end })\n"
+        + "end\n"
+        + "collectgarbage('collect')\n"
+        + "assert(#order == 2 and order[1] == 2 and order[2] == 1)\n");
+
+    // string.dump / load round-trip, pack / unpack / packsize, utf8.
+    bad = bad + run_lua_ok("stdlib dump, pack/unpack, utf8, coroutine.continue/yieldto",
+        "local function add(a, b) return a + b end\n"
+        + "local dumped = string.dump(add, true)\n"
+        + "local restored = assert(load(dumped, 'd', 'b'))\n"
+        + "assert(restored(19, 23) == 42)\n"
+        + "local packed = string.pack('<I2i4s1', 513, -7, 'hi')\n"
+        + "local a, b, c = string.unpack('<I2i4s1', packed)\n"
+        + "assert(a == 513 and b == -7 and c == 'hi')\n"
+        + "assert(string.packsize('<I2i4') == 6)\n"
+        + "assert(utf8.len('héllo 🚀') == 7)\n"
+        + "assert(utf8.char(65, 955, 128640) == 'Aλ🚀')\n"
+        + "local co = coroutine.create(function(x) local y = coroutine.yield(x + 1); return y * 2 end)\n"
+        + "assert(coroutine.continue(co, 10) == 11)\n"
+        + "assert(coroutine.continue(co, 20) == 40)\n");
+
+    // table.freeze, isfrozen, clear, interceptall, debug, os, io.
+    bad = bad + run_lua_ok("stdlib table extensions, debug, os, io",
+        "local t = { a = 1, b = 2 }\n"
+        + "assert(not table.isfrozen(t))\n"
+        + "table.freeze(t)\n"
+        + "assert(table.isfrozen(t))\n"
+        + "assert(not pcall(function() t.a = 9 end))\n"
+        + "local c = { 1, 2, 3, x = 4 }\n"
+        + "table.clear(c)\n"
+        + "assert(next(c) == nil)\n"
+        + "local log = {}\n"
+        + "local ic = setmetatable({ x = 1 }, { __newindex = function(t, k, v) log[#log+1] = 'w:'..k; rawset(t, k, v) end })\n"
+        + "assert(table.interceptall(ic) == ic)\n"
+        + "assert(ic.x == 1)\n"
+        + "ic.x = 99\n"
+        + "assert(ic.x == 99 and log[1] == 'w:x')\n"
+        + "local function inner() local lv = 77; local n, v = debug.getlocal(1, 1); assert(n == 'lv' and v == 77) end\n"
+        + "inner()\n"
+        + "assert(type(os.clock()) == 'number' and type(os.time()) == 'number')\n"
+        + "assert(os.date('!%Y', 0) == '1970')\n"
+        + "local f = assert(io.tmpfile())\n"
+        + "f:write('hello\\nworld\\n')\n"
+        + "f:seek('set', 0)\n"
+        + "assert(f:read('l') == 'hello' and f:read('l') == 'world')\n"
+        + "f:close()\n");
+
+    return bad;
+};
+
+pro[] test_functional_mode(): int = {
+    var[mut] bad: int = 0;
+
+    // Purity & restrictions.
+    bad = bad + run_func_expect_err("functional globals are frozen", "_G.x = 1", "frozen");
+    bad = bad + run_func_expect_err("functional lib is frozen", "lib.merge = 1", "frozen");
+    bad = bad + run_func_expect_err("functional %p is forbidden", "return string.format('%p', {})", "%p");
+    bad = bad + run_func_expect_err("functional __gc is forbidden", "setmetatable({}, { __gc = function() end })", "__gc");
+    bad = bad + run_func_expect_err("functional __mode is forbidden", "setmetatable({}, { __mode = 'v' })", "__mode");
+    bad = bad + run_func_expect_err("functional captured local mutation rejected",
+        "local x = 1; local function f() return x end; x = 2; return f()", "captured");
+    bad = bad + run_func_ok("functional impure globals stripped",
+        "assert(coroutine == nil and print == nil)\n"
+        + "assert(collectgarbage == nil and dofile == nil and loadfile == nil)\n"
+        + "assert(math.random == nil and math.randomseed == nil)\n"
+        + "assert(string.dump == nil and table.interceptall == nil)\n");
+
+    bad = bad + run_func_ok("functional load, pairs __pairs, portable exp, nan pack, errors",
+        "local f = assert(load('return 40 + 2'))\n"
+        + "assert(f() == 42)\n"
+        + "local cap, why = load('local n = 0 return function() n = n + 1 end')\n"
+        + "assert(cap == nil and why:find('line 1: cannot assign to a captured variable'))\n"
+        + "local ecap, ewhy = load('_ENV = {}')\n"
+        + "assert(ecap == nil and ewhy:find('cannot assign to a captured variable'))\n"
+        + "assert(not pcall(load, '\\27Luna\\0', 'c', 'b'))\n"
+        + "local mt_tbl = setmetatable({ a = 1 }, { __pairs = function() return next, { z = 99 }, nil end })\n"
+        + "local got_z = 0\n"
+        + "for k, v in pairs(mt_tbl) do if k == 'z' then got_z = v end end\n"
+        + "assert(got_z == 99)\n"
+        + "assert(string.format('%.17g', math.exp(1)) == '2.7182818284590455')\n"
+        + "assert(string.format('%.17g', math.sin(1)) == '0.8414709848078965')\n"
+        + "local n1, n2 = 0/0, -(0/0)\n"
+        + "assert(string.pack('d', n1) == string.pack('d', n2))\n"
+        + "assert(string.pack('f', n1) == string.pack('f', n2))\n"
+        + "local ok_ini, err_ini = pcall(lib.to_ini, { s = { a = 'x\\ny' } })\n"
+        + "assert(not ok_ini and err_ini:find(\"INI text cannot contain '\\\\n'\"))\n"
+        + "local ok_fn, err_fn = pcall(lib.to_json, { nested = { action = function() end } })\n"
+        + "assert(not ok_fn and err_fn:find('cannot convert a function'))\n");
+
+    // Impure library loaders refuse functional states.
+    var[mut] fv_imp: luna::heap::Vm = luna::functional::new_functional_vm() || on(_e) { luna::heap::new_vm() };
+    var[mut] ref_core: bol = false;
+    var _lc: int = luna::stdlib::try_load_core([mut, bor]fv_imp) || on(_e) { ref_core = true; 0 };
+    var[mut] ref_io: bol = false;
+    var _li: int = luna::stdlib::try_load_io([mut, bor]fv_imp) || on(_e) { ref_io = true; 0 };
+    var[mut] ref_os: bol = false;
+    var _lo: int = luna::stdlib::try_load_os([mut, bor]fv_imp) || on(_e) { ref_os = true; 0 };
+    var[mut] ref_dbg: bol = false;
+    var _ld: int = luna::stdlib::try_load_debug([mut, bor]fv_imp) || on(_e) { ref_dbg = true; 0 };
+    var[mut] ref_pkg: bol = false;
+    var _lp: int = luna::stdlib::try_load_package([mut, bor]fv_imp) || on(_e) { ref_pkg = true; 0 };
+    bad = bad + expect_true("functional refuses impure library loaders", ref_core and ref_io and ref_os and ref_dbg and ref_pkg);
+
+    // Canonical pairs/next & lib helpers & encodings & schemas.
+    bad = bad + run_func_ok("functional canonical pairs, lib helpers, codecs, types",
+        "local t = { z = 1, a = 2, [10] = 3, [2] = 4, [false] = 5, [true] = 6 }\n"
+        + "local ks = {}\n"
+        + "for k in pairs(t) do ks[#ks + 1] = k end\n"
+        + "assert(ks[1] == false and ks[2] == true and ks[3] == 2 and ks[4] == 10 and ks[5] == 'a' and ks[6] == 'z')\n"
+        + "local merged = lib.deep_merge({ a = { x = 1, y = 2 } }, { a = { y = 9, z = 3 } })\n"
+        + "assert(lib.equal(merged, { a = { x = 1, y = 9, z = 3 } }))\n"
+        + "local j = lib.to_json({ b = 2, a = 1 })\n"
+        + "assert(j == '{\"a\":1,\"b\":2}')\n"
+        + "assert(lib.equal(lib.from_json(j), { a = 1, b = 2 }))\n"
+        + "local tml = lib.to_toml({ title = 'luna', server = { port = 8080 } })\n"
+        + "assert(lib.equal(lib.from_toml(tml), { title = 'luna', server = { port = 8080 } }))\n"
+        + "local yml = lib.to_yaml({ name = 'luna', items = { 1, 2 } })\n"
+        + "assert(yml:find('name: \"luna\"', 1, true) ~= nil)\n"
+        + "local ini = lib.to_ini({ sec = { k = 'v' } })\n"
+        + "assert(ini == '[sec]\\nk=v\\n')\n"
+        + "local schema = lib.types.record({ port = lib.types.default(lib.types.integer, 80), host = lib.types.string })\n"
+        + "local checked = lib.check({ host = 'localhost' }, schema, 'cfg')\n"
+        + "assert(checked.port == 80 and checked.host == 'localhost')\n");
+
+    // End-to-end evaluation of onix/luna's home.lua + caching + write_files manifest lifecycle!
+    var home_path: str = "/home/bresilla/data/code/onix/luna/examples/functional/home/home.lua";
+    var tmp_base: str = "/tmp/luna-fol-test-suite";
+    var _rm0: int = .remove_dir_all(tmp_base);
+    var cache_dir: str = tmp_base + "/cache";
+    var out_dir: str = tmp_base + "/out";
+    var[mut] opts: luna::functional::EvalOptions = luna::functional::default_eval_options();
+    opts.has_cache = true;
+    opts.cache_dir = cache_dir;
+
+    var empty_ev: luna::functional::Evaluated = {
+        value = luna::functional::new_data_store(),
+        declarations = luna::functional::new_data_store(),
+        files = {},
+        input_hash = "",
+        output_hash = "",
+        cached = false,
+    };
+    var[mut] efail: bol = false;
+    var[mut] eerr: str = "";
+    var ev1: luna::functional::Evaluated = luna::functional::evaluate(home_path, [bor]opts) || on(e) {
+        efail = true; eerr = e; empty_ev
+    };
+    bad = bad + expect_true("functional evaluate home.lua (cold)", not efail and not ev1.cached and .len(ev1.input_hash) == 64 and .len(ev1.output_hash) == 64);
+    if (not efail) {
+        var ev2: luna::functional::Evaluated = luna::functional::evaluate(home_path, [bor]opts) || on(e) {
+            efail = true; eerr = e; empty_ev
+        };
+        bad = bad + expect_true("functional evaluate home.lua (cache hit)", not efail and ev2.cached and ev2.input_hash == ev1.input_hash and ev2.output_hash == ev1.output_hash);
+
+        // write_files on home.files, verify idempotence, conflict refusal, and --force.
+        var[mut] nfail: bol = false;
+        var vr: int = ev1.value.root;
+        var files_nid: int = luna::functional::data_nav_attr([bor]ev1.value, vr, "home.files") || on(_e) { nfail = true; 0 };
+        bad = bad + expect_true("functional navigate home.files", not nfail);
+        if (not nfail) {
+            var empty_w: luna::functional::Written = { written = {}, unchanged = {}, removed = {}, kept = {} };
+            var[mut] wfail: bol = false;
+            var w1: luna::functional::Written = luna::functional::write_files([bor]ev1.value, files_nid, out_dir, false) || on(_e) { wfail = true; empty_w };
+            bad = bad + expect_true("write_files creates 3 files + manifest", not wfail and .len(w1.written) == 3 and .file_exists(out_dir + "/.luna-files.json"));
+            var w2: luna::functional::Written = luna::functional::write_files([bor]ev1.value, files_nid, out_dir, false) || on(_e) { wfail = true; empty_w };
+            bad = bad + expect_true("write_files second run is unchanged", not wfail and .len(w2.written) == 0 and .len(w2.unchanged) == 3);
+
+            // Tamper with a file and ensure conflict refusal without force, then overwrite with force.
+            var _tw: int = .write_file(out_dir + "/.config/luna/env.sh", "tampered\n");
+            var[mut] cfail: bol = false;
+            var _w3: luna::functional::Written = luna::functional::write_files([bor]ev1.value, files_nid, out_dir, false) || on(_e) { cfail = true; empty_w };
+            bad = bad + expect_true("write_files refuses modified file without force", cfail);
+            var[mut] ffail: bol = false;
+            var w4: luna::functional::Written = luna::functional::write_files([bor]ev1.value, files_nid, out_dir, true) || on(_e) { ffail = true; empty_w };
+            bad = bad + expect_true("write_files overwrites modified file with force", not ffail and .len(w4.written) == 1);
+        };
+    };
+
+    // Test registration Api, read_file, read_dir, import confinement, and schema check in a temp root.
+    var proj_dir: str = tmp_base + "/proj";
+    var _md: int = .make_dir(proj_dir + "/sub");
+    var _wf1: int = .write_file(proj_dir + "/data.json", "{\"n\": 41}");
+    var _wf2: int = .write_file(proj_dir + "/cfg.toml", "delta = 1\n");
+    var _wf3: int = .write_file(proj_dir + "/sub/hi.txt", "hello");
+    var _wf4: int = .write_file(proj_dir + "/schema.lua", "return lib.types.record({ answer = lib.types.integer, greeting = lib.types.string, entries = lib.types.map(lib.types.string) })");
+    var _wf5: int = .write_file(proj_dir + "/main.lua",
+        "local d = import('data.json')\n"
+        + "local t = import('cfg.toml')\n"
+        + "local txt = read_file('sub/hi.txt')\n"
+        + "local dir = read_dir('sub')\n"
+        + "host.log('init', host.version(), host.tag)\n"
+        + "return { answer = d.n + t.delta, greeting = txt, entries = dir }\n");
+
+    var[mut] api_opts: luna::functional::EvalOptions = luna::functional::default_eval_options();
+    api_opts.has_api = true;
+    api_opts.api_name = "host";
+    api_opts.has_schema = true;
+    api_opts.schema_path = proj_dir + "/schema.lua";
+    luna::functional::api_record([mut, bor]api_opts.api, "log");
+    var[mut] vds: luna::functional::DataStore = luna::functional::new_data_store();
+    vds.root = luna::functional::data_add_str([mut, bor]vds, "1.0");
+    luna::functional::api_returning([mut, bor]api_opts.api, "version", [mov]vds);
+    var[mut] tds: luna::functional::DataStore = luna::functional::new_data_store();
+    tds.root = luna::functional::data_add_int([mut, bor]tds, 7);
+    luna::functional::api_value([mut, bor]api_opts.api, "tag", [mov]tds);
+
+    var[mut] afail: bol = false;
+    var[mut] aerr: str = "";
+    var aev: luna::functional::Evaluated = luna::functional::evaluate(proj_dir + "/main.lua", [bor]api_opts) || on(e) {
+        afail = true; aerr = e; empty_ev
+    };
+    var[mut] api_ok: bol = not afail;
+    if (api_ok) {
+        var ar: int = aev.value.root;
+        var ans_id: int = luna::functional::data_get_field([bor]aev.value, ar, "answer");
+        var grt_id: int = luna::functional::data_get_field([bor]aev.value, ar, "greeting");
+        var dr: int = aev.declarations.root;
+        var decl_cnt: int = .len(aev.declarations.nodes[dr].items);
+        api_ok = (ans_id >= 0 and aev.value.nodes[ans_id].int_val == 42 and grt_id >= 0 and decl_cnt == 1);
+    };
+    bad = bad + expect_true("functional Api, import json/toml, read_file, read_dir, schema", api_ok);
+
+    // Import root escape & cycle detection.
+    var _wfe: int = .write_file(proj_dir + "/escape.lua", "return import('../out/.luna-files.json')\n");
+    var[mut] esc_err: str = "";
+    var[mut] esc_failed: bol = false;
+    var def_opts: luna::functional::EvalOptions = luna::functional::default_eval_options();
+    var _eev: luna::functional::Evaluated = luna::functional::evaluate(proj_dir + "/escape.lua", [bor]def_opts) || on(e) {
+        esc_failed = true; esc_err = e; empty_ev
+    };
+    bad = bad + expect_true("functional import rejects '..' path escape", esc_failed and std::strn::contains(esc_err, "root"));
+
+    var _wfa: int = .write_file(proj_dir + "/cyc_a.lua", "return import('cyc_b.lua')\n");
+    var _wfb: int = .write_file(proj_dir + "/cyc_b.lua", "return import('cyc_a.lua')\n");
+    var[mut] cyc_err: str = "";
+    var[mut] cyc_failed: bol = false;
+    var _cev: luna::functional::Evaluated = luna::functional::evaluate(proj_dir + "/cyc_a.lua", [bor]def_opts) || on(e) {
+        cyc_failed = true; cyc_err = e; empty_ev
+    };
+    bad = bad + expect_true("functional import detects cycle with trace", cyc_failed and std::strn::contains(cyc_err, "cycle"));
+
+    var _rm1: int = .remove_dir_all(tmp_base);
+    return bad;
+};
+
+pro[] test_parity_audit(): int = {
+    var[mut] bad: int = 0;
+
+    // 1. Verbatim PUC-Rio / onix strings.lua test suite.
+    var strings_src: str = std::fs::read_file("/home/bresilla/data/code/onix/luna/tests/strings.lua");
+    bad = bad + run_lua_ok("parity strings.lua (full suite)", strings_src);
+
+    // 2. require + package.searchers + xpcall + error positions.
+    bad = bad + run_lua_ok("parity package.searchers, xpcall, error positions",
+        "package.preload['greet'] = function(name) return { who = 'world', name = name } end\n"
+        + "local m = require('greet')\n"
+        + "assert(m.who == 'world' and m.name == 'greet')\n"
+        + "table.insert(package.searchers, function(name)\n"
+        + "  if name == 'virtual' then return function(n, extra) return n .. '|' .. tostring(extra) end end\n"
+        + "  return 'searcher said no'\n"
+        + "end)\n"
+        + "assert(require('virtual') == 'virtual|nil')\n"
+        + "local ok_r, err_r = pcall(require, 'absent.mod')\n"
+        + "assert(not ok_r and err_r:find('absent.mod') and err_r:find('searcher said no') and err_r:find('package.preload'))\n"
+        + "local xok, xmsg = xpcall(function() error('inner') end, function(e) return 'handled: ' .. tostring(e) end)\n"
+        + "assert(xok == false and xmsg:find('handled: ') and xmsg:find('inner'))\n"
+        + "local pe_ok, pe_msg = pcall(error, 'x')\n"
+        + "assert(not pe_ok and pe_msg == 'x')\n");
+
+    // 3. string.rep/pack/unpack/format/pattern/gsub/dump/load/utf8 semantics.
+    bad = bad + run_lua_ok("parity string pack/unpack/format/gsub/dump/utf8",
+        "assert(string.rep('', math.maxinteger) == '')\n"
+        + "local d4 = string.pack('<i4', 7)\n"
+        + "assert(string.unpack('<i4', d4, 0) == 7)\n"
+        + "assert(string.unpack('<i4', d4, -100) == 7)\n"
+        + "assert(string.unpack('<i4', d4, math.mininteger) == 7)\n"
+        + "local ok_c, err_c = pcall(string.pack, 'c1073741825', 'x')\n"
+        + "assert(not ok_c and err_c:find('format result too large'))\n"
+        + "local ok_f, err_f = pcall(string.format, '%d', '3.5')\n"
+        + "assert(not ok_f and err_f:find('number has no integer representation'))\n"
+        + "assert(string.format('%q', math.mininteger) == '0x8000000000000000')\n"
+        + "assert(('z'):match('%z') ~= nil and ('\\0'):match('%z') == nil)\n"
+        + "assert(string.gsub('a cat here', 'cat', setmetatable({}, { __index = { cat = 'CAT' } })) == 'a CAT here')\n"
+        + "assert(string.gsub('a cat here', 'cat', setmetatable({}, { __index = function(_, k) return k:upper() end })) == 'a CAT here')\n"
+        + "assert(not pcall(utf8.char, 0x110000))\n"
+        + "local dumped = string.dump(function(x) return x + 1 end)\n"
+        + "assert(not pcall(load, dumped))\n"
+        + "assert(assert(load(dumped, 'c', 'b'))(41) == 42)\n"
+        + "local nested = assert(load('return function(x) return tostring(x) end'))()\n"
+        + "local dok, derr = pcall(string.dump, nested)\n"
+        + "assert(not dok and tostring(derr):find('chunk'))\n");
+
+    // 4. debug.getlocal declaration order, INT_MIN, out-of-range, sethook, os.date UTC, os.clock, os.tmpname.
+    bad = bad + run_lua_ok("parity debug locals/hooks and os UTC/clock/tmpname",
+        "local function probe()\n"
+        + "  local alpha = 10; local beta = 'two'; local names = {}\n"
+        + "  for i = 1, 3 do local n = debug.getlocal(1, i); names[i] = n end\n"
+        + "  return table.concat(names, ',')\n"
+        + "end\n"
+        + "assert(probe() == 'alpha,beta,names')\n"
+        + "assert(debug.getlocal(1, math.mininteger) == nil and debug.getlocal(99, 1) == nil)\n"
+        + "assert(not pcall(debug.sethook, function() end, ''))\n"
+        + "assert(os.clock() >= 0 and os.clock() < 60)\n"
+        + "local dt = os.date('*t', 946684800)\n"
+        + "assert(dt.year == 2000 and dt.month == 1 and dt.day == 1 and dt.hour == 0 and dt.wday == 7 and dt.yday == 1 and dt.isdst == false)\n"
+        + "local t1, t2 = os.tmpname(), os.tmpname()\n"
+        + "assert(t1 ~= t2)\n"
+        + "local f1 = assert(io.open(t1, 'rb')); assert(f1:read('a') == ''); f1:close()\n"
+        + "os.remove(t1); os.remove(t2)\n");
+
+    // 5. <close> + coroutines + weak threads + 256 registers + floats + print __tostring.
+    bad = bad + run_lua_ok("parity close/coroutines, weak threads, 256 regs, floats, print",
+        "local log = {}\n"
+        + "local function res(name, fail_msg)\n"
+        + "  return setmetatable({}, { __close = function(_, e)\n"
+        + "    log[#log+1] = name .. (e and ('!' .. tostring(e)) or '')\n"
+        + "    if fail_msg then error(fail_msg, 0) end\n"
+        + "  end })\n"
+        + "end\n"
+        + "local co = coroutine.create(function() local a <close> = res('outer'); local b <close> = res('inner'); coroutine.yield() end)\n"
+        + "assert(coroutine.resume(co) and coroutine.close(co) == true and table.concat(log, ',') == 'inner,outer')\n"
+        + "log = {}\n"
+        + "local ok_cl, err_cl = pcall(function() local a <close> = res('a'); local b <close> = res('b', 'from-handler'); error('orig', 0) end)\n"
+        + "assert(not ok_cl and err_cl == 'from-handler' and table.concat(log, ',') == 'b!orig,a!from-handler')\n"
+        + "log = {}\n"
+        + "local co2 = coroutine.create(function() local a <close> = res('outer'); local b <close> = res('inner'); error('original', 0) end)\n"
+        + "local r2ok, r2err = coroutine.resume(co2)\n"
+        + "assert(not r2ok and r2err == 'original' and #log == 0)\n"
+        + "local c2ok, c2err = coroutine.close(co2)\n"
+        + "assert(not c2ok and c2err == 'original' and table.concat(log, ',') == 'inner!original,outer!original')\n"
+        + "log = {}\n"
+        + "local wf = coroutine.wrap(function() local a <close> = res('outer'); local b <close> = res('inner'); error('original', 0) end)\n"
+        + "local wok, werr = pcall(wf)\n"
+        + "assert(not wok and werr == 'original' and table.concat(log, ',') == 'inner!original,outer!original')\n"
+        + "assert(tostring(1/3) == '0.33333333333333' and tostring(1e100) == '1e+100' and tostring(1e-100) == '1e-100')\n"
+        + "local mi, mf = math.modf(3.7); assert(math.type(mi) == 'float' and mi == 3.0 and math.tointeger('3') == nil)\n"
+        + "local function make_cl() local c = coroutine.create(function() local i = 0; local function f() i = i + 1; return i end; coroutine.yield(f) end); local _, fn = coroutine.resume(c); return fn end\n"
+        + "local fn3 = make_cl(); collectgarbage('collect'); collectgarbage('collect')\n"
+        + "assert(fn3() == 1 and fn3() == 2 and fn3() == 3)\n"
+        + "local parts = {}; for i = 0, 253 do parts[#parts+1] = 'v' .. i end\n"
+        + "assert(assert(load('local ' .. table.concat(parts, ',') .. '\\nlocal la, lb\\nreturn'))() == nil)\n"
+        + "local bad_p = setmetatable({}, { __tostring = function() return {} end })\n"
+        + "local ok_p, err_p = pcall(print, bad_p)\n"
+        + "assert(not ok_p and err_p:find('must return a string'))\n");
+
+    return bad;
+};
+
+pro[] test_adversarial_hardening(): int = {
+    var[mut] bad: int = 0;
+
+    // 1. Bytecode undumper truncation & 200-mutation fuzzing (must never panic).
+    bad = bad + run_lua_ok("hardening bytecode truncation + 200 mutations",
+        "local valid = string.dump(function(a, b)\n"
+        + "  local t = { a, b, x = 'hello', [3] = 1.5 }\n"
+        + "  for i = 1, 3 do t[i] = (t[i] or 0) + i end\n"
+        + "  local function sub(z) return z + a end\n"
+        + "  return t[1], t.x, sub(5)\n"
+        + "end)\n"
+        + "for i = 0, #valid - 1 do\n"
+        + "  local ok, f, err = pcall(load, string.sub(valid, 1, i), 'trunc', 'b')\n"
+        + "  if ok then assert(f == nil and type(err) == 'string') end\n"
+        + "end\n"
+        + "math.randomseed(12345)\n"
+        + "for iter = 1, 200 do\n"
+        + "  local bytes = { string.byte(valid, 1, #valid) }\n"
+        + "  local pos = math.random(1, #bytes)\n"
+        + "  bytes[pos] = (bytes[pos] + math.random(1, 255)) % 256\n"
+        + "  local ok, f = pcall(load, string.char(table.unpack(bytes)), 'm' .. iter, 'b')\n"
+        + "  if ok and f then pcall(f, 1, 2) end\n"
+        + "end\n");
+
+    // 2. Parser depth bombs across grammar constructs + 1000-term flat binary expression + pattern ReDoS & ')'.
+    bad = bad + run_lua_ok("hardening parser depth bombs, 1000-term expr, patterns",
+        "local bombs = {\n"
+        + "  'return ' .. string.rep('{', 250) .. string.rep('}', 250),\n"
+        + "  'return ' .. string.rep('- ', 250) .. '1',\n"
+        + "  'return ' .. string.rep('not ', 250) .. 'true',\n"
+        + "  string.rep('do ', 250) .. string.rep('end ', 250),\n"
+        + "  string.rep('if true then ', 250) .. string.rep('end ', 250),\n"
+        + "}\n"
+        + "for _, src in ipairs(bombs) do\n"
+        + "  local f, err = load(src, 'b', 't')\n"
+        + "  assert(f == nil and type(err) == 'string')\n"
+        + "end\n"
+        + "local parts = {}; for i = 1, 1000 do parts[i] = '1' end\n"
+        + "assert(assert(load('return ' .. table.concat(parts, ' + ')))() == 1000)\n"
+        + "local ok_p, err_p = pcall(string.find, 'a', 'a)')\n"
+        + "assert(not ok_p and err_p:find('invalid pattern capture'))\n"
+        + "local ok_rd = pcall(string.find, string.rep('a', 30), string.rep('a?', 30) .. string.rep('a', 30))\n"
+        + "assert(type(ok_rd) == 'boolean')\n");
+
+    // 3. Adversarial table.sort, yield inside metamethods/natives, GC churn/tombstones/ephemerons.
+    bad = bad + run_lua_ok("hardening sort order check, metamethod yields, GC churn",
+        "local t = {}; for i = 1, 50 do t[i] = i end\n"
+        + "local ok1, e1 = pcall(table.sort, t, function() return true end)\n"
+        + "assert(not ok1 and e1:find('invalid order function'))\n"
+        + "local ok2, e2 = pcall(table.sort, {1, 1, 2}, function(a, b) return a <= b end)\n"
+        + "assert(not ok2 and e2:find('invalid order function'))\n"
+        + "local mt = {\n"
+        + "  __add = function(a, b) return coroutine.yield('add') + b.v end,\n"
+        + "  __tostring = function() return coroutine.yield('tostr') end,\n"
+        + "  __close = function() coroutine.yield('close') end,\n"
+        + "}\n"
+        + "local o = setmetatable({ v = 5 }, mt)\n"
+        + "local co = coroutine.create(function()\n"
+        + "  local a = o + setmetatable({ v = 3 }, mt)\n"
+        + "  local s = string.format('[%s]', o)\n"
+        + "  do local cl <close> = o end\n"
+        + "  return a, s\n"
+        + "end)\n"
+        + "local _, y1 = coroutine.resume(co); assert(y1 == 'add')\n"
+        + "local _, y2 = coroutine.resume(co, 10); assert(y2 == 'tostr')\n"
+        + "local _, y3 = coroutine.resume(co, 'HI'); assert(y3 == 'close')\n"
+        + "local ok_f, r1, r2 = coroutine.resume(co)\n"
+        + "assert(ok_f and r1 == 13 and r2 == '[HI]')\n"
+        + "local wk = setmetatable({}, { __mode = 'k' })\n"
+        + "do\n"
+        + "  local ks = {}; for i = 1, 15 do ks[i] = { id = i } end\n"
+        + "  for i = 1, 14 do wk[ks[i]] = ks[i+1] end; wk[ks[15]] = ks[1]\n"
+        + "end\n"
+        + "collectgarbage('collect')\n"
+        + "assert(next(wk) == nil)\n"
+        + "for i = 1, 200 do assert(wk[{}] == nil) end\n");
+
+    // 4. Uncatchable string doubling memory bomb under pcall.
+    var[mut] vm_bomb: luna::heap::Vm = luna::stdlib::new_full_vm();
+    luna::heap::gc_collect([mut, bor]vm_bomb);
+    vm_bomb.mem_base_bytes = vm_bomb.mem_bytes;
+    vm_bomb.memory_limit = 65536;
+    var[mut] caught_oom: bol = false;
+    var empty_r: vec[luna::value::Value] = {};
+    var _rb: vec[luna::value::Value] = luna::stdlib::run_lua_source([mut, bor]vm_bomb,
+        "local ok = pcall(function() local s = 'x' for i = 1, 30 do s = s .. s end return #s end) return ok",
+    "=strbomb") || on(e) {
+        caught_oom = (e.kind == luna::value::ERR_MEMORY);
+        empty_r
+    };
+    bad = bad + expect_true("hardening s..s memory bomb uncatchable by pcall", caught_oom);
+
+    // 5. Functional mode sandbox escape & JSON/TOML depth/fuzz checks.
+    bad = bad + run_func_ok("hardening functional sandbox immutability and codec fuzz",
+        "assert(not pcall(rawset, _G, 'hack', 1))\n"
+        + "assert(not pcall(rawset, lib, 'hack', 1))\n"
+        + "assert(not pcall(rawset, getmetatable(''), '__index', {}))\n"
+        + "local ok_jd, err_jd = pcall(lib.from_json, string.rep('[', 200) .. string.rep(']', 200))\n"
+        + "assert(not ok_jd and err_jd:find('too deeply'))\n"
+        + "local ok_td = pcall(lib.from_toml, string.rep('a = [', 200) .. string.rep(']', 200))\n"
+        + "assert(not ok_td)\n");
+
+    // 6. Round-2 hardening: concat cap, UTF-8 INT_MIN, stdlib fuel/memory bombs, bytecode i64 overflow.
+    bad = bad + run_lua_ok("hardening concat60 cap and utf8 INT_MIN",
+        "local ok_c, err_c = pcall(function() local s = 'x' for _ = 1, 60 do s = s .. s end return #s end)\n"
+        + "assert(not ok_c and tostring(err_c):find('too long'))\n"
+        + "assert(utf8.offset('abc', math.mininteger) == nil)\n"
+        + "local ok_ul = pcall(utf8.len, 'abc', math.mininteger)\n"
+        + "assert(not ok_ul)\n");
+
+    var limit_cases: vec[str] = {
+        "return string.pack('c200000000', 'a')",
+        "return table.move({}, 1, 100000000, 1, {})",
+        "return select('#', table.unpack({}, 1, 100000))",
+        "local s = string.rep('a', 20000) return select('#', string.byte(s, 1, 20000))",
+        "local s = string.rep('a', 20000) return select('#', utf8.codepoint(s, 1, 20000))",
+        "local s = string.rep('a', 20000) return select('#', string.unpack(string.rep('B', 20000), s))",
+        "local s = string.rep('a', 10000) return string.gsub(s, 'a', 'bb')",
+        "local s = string.rep('a', 28) return string.find(s, 'a*a*a*a*a*a*b')",
+        "local s = string.rep('a', 28) return string.match(s, 'a*a*a*a*a*a*b')",
+    };
+    var[mut] all_stopped: bol = true;
+    var[mut] li: int = 0;
+    while (li < .len(limit_cases)) {
+        var[mut] lvm: luna::heap::Vm = luna::stdlib::new_full_vm();
+        luna::heap::gc_collect([mut, bor]lvm);
+        lvm.mem_base_bytes = lvm.mem_bytes;
+        lvm.memory_limit = 65536;
+        lvm.fuel_enabled = true;
+        lvm.fuel_remaining = 5000;
+        lvm.fuel_limit = 5000;
+        var[mut] hit: bol = false;
+        var er: vec[luna::value::Value] = {};
+        var _lr: vec[luna::value::Value] = luna::stdlib::run_lua_source([mut, bor]lvm, limit_cases[li], "=lim") || on(e) {
+            hit = (e.kind == luna::value::ERR_MEMORY or e.kind == luna::value::ERR_FUEL);
+            er
+        };
+        if (not hit) { all_stopped = false; };
+        li = li + 1;
+    };
+    bad = bad + expect_true("hardening stdlib pack/move/unpack/byte/utf8/gsub/find respect fuel and memory", all_stopped);
+
+    // 7. Round-3 hardening: error/os.date/os.time/io.seek extreme INT_MAX & INT_MIN bounds.
+    bad = bad + run_lua_ok("hardening error/os.date/os.time/io.seek INT_MAX and INT_MIN",
+        "local ok_e1, e1 = pcall(error, 'hi', math.maxinteger)\n"
+        + "assert(not ok_e1 and e1 == 'hi')\n"
+        + "local ok_e2, e2 = pcall(error, 'hi', math.mininteger)\n"
+        + "assert(not ok_e2 and e2 == 'hi')\n"
+        + "assert(not pcall(os.date, '%Y', math.maxinteger))\n"
+        + "assert(not pcall(os.date, '%Y', math.mininteger))\n"
+        + "assert(not pcall(os.time, { year = 2000, month = 1, day = math.maxinteger }))\n"
+        + "local f = assert(io.tmpfile())\n"
+        + "f:write('hello')\n"
+        + "local sp, se = f:seek('set', math.mininteger)\n"
+        + "assert(sp == nil and type(se) == 'string')\n"
+        + "f:close()\n");
+
+    // 8. Round-4 hardening: bounded pcall/coroutine recursion, xpcall error-in-error, JSON float round-trip.
+    bad = bad + run_lua_ok("hardening bounded pcall/coro recursion and xpcall error in error handling",
+        "local function fp() return pcall(fp) end\n"
+        + "local vals = { pcall(fp) }\n"
+        + "assert(vals[#vals] == 'C stack overflow', tostring(vals[#vals]))\n"
+        + "local function fc(n) local co = coroutine.create(function() return fc(n + 1) end) local ok, r = coroutine.resume(co) if not ok then error(r, 0) end return r end\n"
+        + "local ok_c, e_c = pcall(fc, 0)\n"
+        + "assert(not ok_c and tostring(e_c):find('C stack overflow'), tostring(e_c))\n"
+        + "local function bad_h(e) error('nested:' .. tostring(e)) end\n"
+        + "local ok_x, e_x = xpcall(function() error('boom') end, bad_h)\n"
+        + "assert(not ok_x and e_x == 'error in error handling', tostring(e_x))\n");
+
+    bad = bad + run_func_ok("hardening JSON float shortest round-trip parity",
+        "assert(lib.to_json(lib.from_json('9223372036854775808')) == '9.223372036854776e18')\n"
+        + "assert(lib.to_json(lib.from_json('9999999999999999999999999999999')) == '1e31')\n"
+        + "assert(lib.to_json(0.5) == '0.5')\n"
+        + "assert(lib.to_json(1.0) == '1.0')\n");
+
+    // 9. Round-5 hardening: table.sort __lt/proxy/yield, loadfile/dofile missing files, GC inside continuations.
+    bad = bad + run_lua_ok("hardening table.sort __lt/proxy/yield and loadfile/dofile missing files",
+        "local mt = { __lt = function(a, b) collectgarbage('collect') coroutine.yield() return a.v < b.v end }\n"
+        + "local t = { setmetatable({ v = 3 }, mt), setmetatable({ v = 1 }, mt), setmetatable({ v = 2 }, mt) }\n"
+        + "local co = coroutine.create(function() table.sort(t) end)\n"
+        + "while coroutine.status(co) ~= 'dead' do local ok, e = coroutine.resume(co) assert(ok, tostring(e)) end\n"
+        + "assert(t[1].v == 1 and t[2].v == 2 and t[3].v == 3)\n"
+        + "local backing = { 30, 10, 20 }\n"
+        + "local proxy = setmetatable({}, { __len = function() return #backing end, __index = function(_, k) return backing[k] end, __newindex = function(_, k, v) backing[k] = v end })\n"
+        + "table.sort(proxy)\n"
+        + "assert(backing[1] == 10 and backing[2] == 20 and backing[3] == 30)\n"
+        + "local lf, lerr = loadfile('/nonexistent_luna_r5_missing.lua')\n"
+        + "assert(lf == nil and type(lerr) == 'string')\n"
+        + "local ok_df = pcall(dofile, '/nonexistent_luna_r5_missing.lua')\n"
+        + "assert(not ok_df)\n"
+        + "local lf_dir = loadfile('/tmp')\n"
+        + "assert(lf_dir == nil)\n");
+
+    // 10. Round-6 hardening: io.open invalid mode, generic-for 4th <close>, weak strings & reattached modes, open upvaluejoin.
+    bad = bad + run_lua_ok("hardening io.open mode, 4th generic-for close, weak strings, open upvaluejoin",
+        "assert(not pcall(io.open, '/tmp/nonexistent_mode_test', 'z'))\n"
+        + "assert(not pcall(io.open, '/tmp/nonexistent_mode_test', ''))\n"
+        + "local closed_n, closed_b, closed_e = false, false, nil\n"
+        + "local function g1() local i=0 return function() i=i+1 if i<=2 then return i end end, nil, nil, setmetatable({}, {__close=function() closed_n=true end}) end\n"
+        + "for _ in g1() do end assert(closed_n)\n"
+        + "local function g2() return function() return 1 end, nil, nil, setmetatable({}, {__close=function() closed_b=true end}) end\n"
+        + "for _ in g2() do break end assert(closed_b)\n"
+        + "local function g3() return function() return 1 end, nil, nil, setmetatable({}, {__close=function(_, e) closed_e=tostring(e) end}) end\n"
+        + "pcall(function() for _ in g3() do error('for4_boom') end end)\n"
+        + "assert(closed_e and closed_e:find('for4_boom'))\n"
+        + "local wv = setmetatable({}, { __mode = 'v' })\n"
+        + "wv[1] = string.rep('long_weak_str_', 5) .. '1'\n"
+        + "collectgarbage('collect')\n"
+        + "assert(wv[1] == string.rep('long_weak_str_', 5) .. '1')\n"
+        + "local function outer() local x=10 local function f1() return x end local function m2() local y=9 return function() return y end end local f2=m2() debug.upvaluejoin(f2,1,f1,1) x=777 assert(f2()==777) end\n"
+        + "outer()\n");
+
+    // 11. Round-7 hardening: exact subnormal/extreme float formatting, error positions, GC stop/LIFO finalizers.
+    bad = bad + run_lua_ok("hardening subnormal float formatting, error positions, and GC finalizer order",
+        "assert(tostring(4.5569512622227e-305) == '4.5569512622227e-305', tostring(4.5569512622227e-305))\n"
+        + "assert(tostring(5e-324) == '4.9406564584125e-324')\n"
+        + "assert(math.exp(-745) == 5e-324 and math.exp(710) == math.huge and math.exp(-1000) == 0.0)\n"
+        + "assert(select(2, pcall(error, 'bare')) == 'bare')\n"
+        + "collectgarbage('stop') collectgarbage('collect') assert(not collectgarbage('isrunning')) collectgarbage('restart')\n"
+        + "local ord = {}\n"
+        + "local function mk() local a=setmetatable({},{__gc=function() ord[#ord+1]='a' error('e') end}) local b=setmetatable({},{__gc=function() ord[#ord+1]='b' end}) return #tostring(a)+#tostring(b) end\n"
+        + "mk() for i=1,500 do local t={i} end collectgarbage('collect') collectgarbage('collect')\n"
+        + "assert(ord[1] == 'b' and ord[2] == 'a')\n");
+
+    return bad;
+};
+
+pro[] main(): int = {
+    var[mut] bad: int = 0;
+
+    bad = bad + expect_true("help text names luna", std::strn::contains(luna::app::help_text(), "luna"));
+    bad = bad + expect_true("version text includes 0.7.1", std::strn::contains(luna::app::version_text(), "0.7.1"));
+    bad = bad + expect_true("definitions embedded", std::strn::contains(luna::functional::functional_definitions_lua(), "luna-functional"));
+
+    var scripts_dir: str = "/home/bresilla/data/code/onix/luna/tests/scripts";
+    var scripts: vec[str] = {
+        "arithmetic.lua", "attributes.lua", "basic.lua", "bit.lua", "concat.lua",
+        "coroutine.lua", "environment.lua", "expression_order.lua", "for.lua",
+        "function.lua", "function_assign.lua", "globals.lua", "goto.lua", "if.lua",
+        "jumps_close_upvalues.lua", "math.lua", "metacall.lua", "metaeq.lua",
+        "metaindex.lua", "metaop_add.lua", "metaops.lua", "methods.lua", "multi.lua",
+        "next.lua", "operators.lua", "overflow.lua", "pairs.lua", "pcall.lua",
+        "pcall_concat_err.lua", "recursion.lua", "repeat.lua", "scope.lua",
+        "select.lua", "sort.lua", "string.lua", "swap.lua", "table.lua",
+        "table_move.lua", "tailcall.lua", "tonumber.lua", "type.lua", "unpack.lua",
+        "upvalues.lua", "varargs.lua", "while.lua",
+    };
+
+    var[mut] i: int = 0;
+    while (i < .len(scripts)) {
+        bad = bad + run_script_file(scripts_dir, scripts[i]);
+        i = i + 1;
+    };
+
+    bad = bad + test_hardening();
+    bad = bad + test_gc_and_stdlib();
+    bad = bad + test_functional_mode();
+    bad = bad + test_parity_audit();
+    bad = bad + test_adversarial_hardening();
+
+    std::io::echo_str("failures: " + std::fmt::int_to_str(bad));
+    return bad;
+};

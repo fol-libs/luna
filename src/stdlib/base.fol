@@ -1,0 +1,710 @@
+// Lua 5.4 base standard library.
+
+con BASE_ASSERT: int = 1;
+con BASE_COLLECTGARBAGE: int = 2;
+con BASE_DOFILE: int = 3;
+con BASE_ERROR: int = 4;
+con BASE_GETMETATABLE: int = 5;
+con BASE_IPAIRS: int = 6;
+con BASE_IPAIRS_ITER: int = 7;
+con BASE_LOAD: int = 8;
+con BASE_LOADFILE: int = 9;
+con BASE_NEXT: int = 10;
+con BASE_PAIRS: int = 11;
+con BASE_PCALL: int = 12;
+con BASE_PRINT: int = 13;
+con BASE_RAWEQUAL: int = 14;
+con BASE_RAWGET: int = 15;
+con BASE_RAWLEN: int = 16;
+con BASE_RAWSET: int = 17;
+con BASE_SELECT: int = 18;
+con BASE_SETMETATABLE: int = 19;
+con BASE_TONUMBER: int = 20;
+con BASE_TOSTRING: int = 21;
+con BASE_TYPE: int = 22;
+con BASE_WARN: int = 23;
+con BASE_XPCALL: int = 24;
+
+pro[exp] load_base(v[mut, bor]: heap::Vm): non = {
+    var g: int = v.globals_table;
+    heap::register_native(v, g, "assert", NK_BASE, BASE_ASSERT);
+    heap::register_native(v, g, "collectgarbage", NK_BASE, BASE_COLLECTGARBAGE);
+    heap::register_native(v, g, "dofile", NK_BASE, BASE_DOFILE);
+    heap::register_native(v, g, "error", NK_BASE, BASE_ERROR);
+    heap::register_native(v, g, "getmetatable", NK_BASE, BASE_GETMETATABLE);
+    heap::register_native(v, g, "ipairs", NK_BASE, BASE_IPAIRS);
+    heap::register_native(v, g, "load", NK_BASE, BASE_LOAD);
+    heap::register_native(v, g, "loadfile", NK_BASE, BASE_LOADFILE);
+    heap::register_native(v, g, "next", NK_BASE, BASE_NEXT);
+    heap::register_native(v, g, "pairs", NK_BASE, BASE_PAIRS);
+    heap::register_native(v, g, "pcall", NK_BASE, BASE_PCALL);
+    heap::register_native(v, g, "print", NK_BASE, BASE_PRINT);
+    heap::register_native(v, g, "rawequal", NK_BASE, BASE_RAWEQUAL);
+    heap::register_native(v, g, "rawget", NK_BASE, BASE_RAWGET);
+    heap::register_native(v, g, "rawlen", NK_BASE, BASE_RAWLEN);
+    heap::register_native(v, g, "rawset", NK_BASE, BASE_RAWSET);
+    heap::register_native(v, g, "select", NK_BASE, BASE_SELECT);
+    heap::register_native(v, g, "setmetatable", NK_BASE, BASE_SETMETATABLE);
+    heap::register_native(v, g, "tonumber", NK_BASE, BASE_TONUMBER);
+    heap::register_native(v, g, "tostring", NK_BASE, BASE_TOSTRING);
+    heap::register_native(v, g, "type", NK_BASE, BASE_TYPE);
+    heap::register_native(v, g, "warn", NK_BASE, BASE_WARN);
+    heap::register_native(v, g, "xpcall", NK_BASE, BASE_XPCALL);
+
+    var ver_s: int = heap::intern_str(v, "Lua 5.4");
+    heap::set_field_str(v, g, "_VERSION", value::Value::Str(ver_s));
+    var luna_s: int = heap::intern_str(v, "0.7.1");
+    heap::set_field_str(v, g, "_LUNA", value::Value::Str(luna_s));
+    return;
+};
+
+pro base_print_run(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    native_id: int,
+    ret_dest: int,
+    exp_ret: int,
+    args: vec[value::Value],
+    start_idx: int,
+    line_in: str,
+    in_cont: bol,
+): vm::NativeOutcome = {
+    var argc: int = .len(args);
+    var[mut] line: str = line_in;
+    var[mut] i: int = start_idx;
+    while (i < argc) {
+        var av: value::Value = args[i];
+        var mm: value::Value = vm::get_meta_field([bor]v, [bor]av, value::MM_TOSTRING);
+        if (not value::is_nil([bor]mm)) {
+            var[mut] mbase: int = 0;
+            if (in_cont) {
+                var top_i: int = .len(v.threads[tid].frames) - 1;
+                mbase = v.threads[tid].frames[top_i].base;
+                v.threads[tid].frames[top_i].cont_a = i;
+                v.threads[tid].frames[top_i].cont_str = line;
+            } else {
+                var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+                mbase = .len(v.threads[tid].stack);
+                var[mut] pfr: heap::CallFrame = heap::default_frame();
+                pfr.kind = heap::FRAME_PRINT_CONT;
+                pfr.native_id = native_id;
+                pfr.base = mbase;
+                pfr.return_dest = ret_dest;
+                pfr.expected_results = exp_ret;
+                pfr.cont_a = i;
+                pfr.cont_str = line;
+                pfr.cont_list = [mov]args;
+                v.threads[tid].frames.push([mov]pfr);
+            };
+            var cargs: vec[value::Value] = { av };
+            var _pc: int = vm::push_call_frame(v, tid, mm, [bor]cargs, mbase, 1, false) || on(e) {
+                return ret_err(e);
+            };
+            return vm::NativeOutcome::PushedFrame;
+        };
+        if (i > 0) { line = line + "\t"; };
+        line = line + vm::value_to_string_raw([bor]v, [bor]av);
+        i = i + 1;
+    };
+    vm::emit_stdout(v, line + "\n");
+    return ret_none();
+};
+
+pro resume_print_cont(v[mut, bor]: heap::Vm, tid: int, ret_dest: int): vm::NativeOutcome = {
+    var top_i: int = .len(v.threads[tid].frames) - 1;
+    var native_id: int = v.threads[tid].frames[top_i].native_id;
+    var exp_ret: int = v.threads[tid].frames[top_i].expected_results;
+    var mbase: int = v.threads[tid].frames[top_i].base;
+    var idx: int = v.threads[tid].frames[top_i].cont_a;
+    var[mut] line: str = v.threads[tid].frames[top_i].cont_str;
+    var args: vec[value::Value] = v.threads[tid].frames[top_i].cont_list;
+    var[mut] mres: value::Value = value::Value::Nil;
+    if (mbase < .len(v.threads[tid].stack)) {
+        mres = v.threads[tid].stack[mbase];
+    };
+    var[mut] part: str = "";
+    var[mut] ok_str: bol = false;
+    when([bor]mres) {
+        is(value::Value::Str(sid)) { part = heap::str_to_str([bor]v, sid); ok_str = true; }
+        * {}
+    };
+    if (not ok_str) {
+        return ret_err("'__tostring' must return a string");
+    };
+    if (idx > 0) { line = line + "\t"; };
+    line = line + part;
+    return base_print_run(v, tid, native_id, ret_dest, exp_ret, [mov]args, idx + 1, line, true);
+};
+
+pro call_base(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    native_id: int,
+    tag: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): vm::NativeOutcome = {
+    if (argc == -1 and tag == BASE_PRINT) {
+        return resume_print_cont(v, tid, ret_dest);
+    };
+    when(tag) {
+        case(BASE_ASSERT) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'assert' (value expected)"); };
+            var cond: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            if (value::is_truthy([bor]cond)) {
+                var[mut] out: vec[value::Value] = {};
+                var[mut] i: int = 0;
+                while (i < argc) {
+                    out.push(v.threads[tid].stack[base + i]);
+                    i = i + 1;
+                };
+                return ret_vals(v, tid, ret_dest, [bor]out);
+            };
+            if (argc < 2) {
+                return ret_err("assertion failed!");
+            };
+            var msg_v: value::Value = arg_at([bor]v, tid, base, argc, 1);
+            when([bor]msg_v) {
+                is(value::Value::Str(sid)) {
+                    return ret_err(heap::str_to_str([bor]v, sid));
+                }
+                * {
+                    return vm::NativeOutcome::Raise(value::make_err_val(msg_v, vm::value_to_string_raw([bor]v, [bor]msg_v)));
+                }
+            };
+        }
+        case(BASE_COLLECTGARBAGE) {
+            var[mut] opt_s: str = "collect";
+            if (argc >= 1 and not value::is_nil([bor]v.threads[tid].stack[base])) {
+                opt_s = check_str_arg(v, tid, base, argc, 0, "collectgarbage") || on(e) { return ret_err(e); };
+            };
+            if (opt_s == "collect") {
+                var slen: int = .len(v.threads[tid].stack);
+                var[mut] si: int = ret_dest;
+                while (si < slen) {
+                    v.threads[tid].stack[si] = value::Value::Nil;
+                    si = si + 1;
+                };
+                heap::gc_collect(v);
+                return ret_one(v, tid, ret_dest, value::Value::Int(0));
+            } else if (opt_s == "stop") {
+                v.gc_running = false;
+                return ret_one(v, tid, ret_dest, value::Value::Int(0));
+            } else if (opt_s == "restart") {
+                v.gc_running = true;
+                return ret_one(v, tid, ret_dest, value::Value::Int(0));
+            } else if (opt_s == "count") {
+                var kb: flt = .int_to_flt(v.mem_bytes) / 1024.0;
+                return ret_one(v, tid, ret_dest, value::Value::Float(kb));
+            } else if (opt_s == "step") {
+                heap::gc_collect(v);
+                return ret_one(v, tid, ret_dest, value::Value::Bool(true));
+            } else if (opt_s == "isrunning") {
+                var is_run: bol = v.gc_running;
+                return ret_one(v, tid, ret_dest, value::Value::Bool(is_run));
+            } else if (opt_s == "incremental" or opt_s == "generational") {
+                var prev: int = heap::intern_str(v, "incremental");
+                return ret_one(v, tid, ret_dest, value::Value::Str(prev));
+            };
+            return ret_err("invalid option '" + opt_s + "' to 'collectgarbage'");
+        }
+        case(BASE_ERROR) {
+            if (argc < 1) {
+                return vm::NativeOutcome::Raise(value::make_err_val(value::Value::Nil, "nil"));
+            };
+            var err_v: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var level: int = opt_int_arg([bor]v, tid, base, argc, 1, 1, "error") || on(e) { return ret_err(e); };
+            when([bor]err_v) {
+                is(value::Value::Str(sid)) {
+                    var raw_msg: str = heap::str_to_str([bor]v, sid);
+                    var[mut] full: str = raw_msg;
+                    if (level > 0 and level < value::INT_MAX) {
+                        var loc: str = vm::get_error_location([bor]v, tid, level + 1);
+                        full = loc + raw_msg;
+                    };
+                    var fsid: int = heap::intern_str(v, full);
+                    return vm::NativeOutcome::Raise(value::make_err_val(value::Value::Str(fsid), full));
+                }
+                is(value::Value::Int(iv)) {
+                    var raw_msg: str = std::fmt::int_to_str(iv);
+                    var[mut] full: str = raw_msg;
+                    if (level > 0 and level < value::INT_MAX) {
+                        var loc: str = vm::get_error_location([bor]v, tid, level + 1);
+                        full = loc + raw_msg;
+                    };
+                    var fsid: int = heap::intern_str(v, full);
+                    return vm::NativeOutcome::Raise(value::make_err_val(value::Value::Str(fsid), full));
+                }
+                is(value::Value::Float(fv)) {
+                    var raw_msg: str = value::format_lua_float(fv, v.functional);
+                    var[mut] full: str = raw_msg;
+                    if (level > 0 and level < value::INT_MAX) {
+                        var loc: str = vm::get_error_location([bor]v, tid, level + 1);
+                        full = loc + raw_msg;
+                    };
+                    var fsid: int = heap::intern_str(v, full);
+                    return vm::NativeOutcome::Raise(value::make_err_val(value::Value::Str(fsid), full));
+                }
+                * {
+                    return vm::NativeOutcome::Raise(value::make_err_val(err_v, vm::value_to_string_raw([bor]v, [bor]err_v)));
+                }
+            };
+        }
+        case(BASE_GETMETATABLE) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'getmetatable' (value expected)"); };
+            var obj: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var mt: int = vm::get_metatable_id([bor]v, [bor]obj);
+            if (mt < 0) { return ret_one(v, tid, ret_dest, value::Value::Nil); };
+            var prot_key: int = v.meta_str_ids[value::MM_METATABLE];
+            var prot: value::Value = heap::table_raw_get_str([bor]v, mt, prot_key);
+            if (not value::is_nil([bor]prot)) {
+                return ret_one(v, tid, ret_dest, prot);
+            };
+            return ret_one(v, tid, ret_dest, value::Value::Table(mt));
+        }
+        case(BASE_SETMETATABLE) {
+            var tbl_id: int = check_table_arg([bor]v, tid, base, argc, 0, "setmetatable") || on(e) { return ret_err(e); };
+            if (argc < 2) { return ret_err("bad argument #2 to 'setmetatable' (nil or table expected)"); };
+            var cur_mt: int = v.tables[tbl_id].metatable;
+            if (cur_mt >= 0) {
+                var prot_key: int = v.meta_str_ids[value::MM_METATABLE];
+                var prot: value::Value = heap::table_raw_get_str([bor]v, cur_mt, prot_key);
+                if (not value::is_nil([bor]prot)) {
+                    return ret_err("cannot change a protected metatable");
+                };
+            };
+            var mt_val: value::Value = arg_at([bor]v, tid, base, argc, 1);
+            var[mut] new_mt: int = -1;
+            when([bor]mt_val) {
+                is(value::Value::Nil) { new_mt = -1; }
+                is(value::Value::Table(id)) { new_mt = id; }
+                * { return ret_err("bad argument #2 to 'setmetatable' (nil or table expected, got " + value::type_name([bor]mt_val) + ")"); }
+            };
+            var _sm: int = heap::table_set_metatable(v, tbl_id, new_mt) || on(e) { return ret_err(e); };
+            return ret_one(v, tid, ret_dest, value::Value::Table(tbl_id));
+        }
+        case(BASE_IPAIRS) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'ipairs' (value expected)"); };
+            var tbl_v: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var iter_id: int = heap::native_new(v, NK_BASE, BASE_IPAIRS_ITER, "ipairs_iter", {});
+            var out: vec[value::Value] = { value::Value::Native(iter_id), tbl_v, value::Value::Int(0) };
+            return ret_vals(v, tid, ret_dest, [bor]out);
+        }
+        case(BASE_IPAIRS_ITER) {
+            var tbl_v: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var idx: int = check_int_arg([bor]v, tid, base, argc, 1, "ipairs") || on(e) { return ret_err(e); };
+            var nxt_idx: int = .wrapping_add(idx, 1);
+            var mo: vm::MetaOutcome = vm::meta_index([bor]v, tbl_v, value::Value::Int(nxt_idx)) || on(e) { return ret_err(e); };
+            when([bor]mo) {
+                is(vm::MetaOutcome::Done(rv)) {
+                    if (value::is_nil([bor]rv)) {
+                        return ret_one(v, tid, ret_dest, value::Value::Nil);
+                    };
+                    return ret_two(v, tid, ret_dest, value::Value::Int(nxt_idx), rv);
+                }
+                is(vm::MetaOutcome::Call(mc)) {
+                    var cfn: value::Value = mc.func;
+                    var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+                    var mbase: int = .len(v.threads[tid].stack);
+                    var[mut] cfr: heap::CallFrame = heap::default_frame();
+                    cfr.kind = heap::FRAME_META_CONT;
+                    cfr.cont_op = vm::CONT_IPAIRS_CHECK;
+                    cfr.base = mbase;
+                    cfr.return_dest = ret_dest;
+                    cfr.expected_results = exp_ret;
+                    cfr.cont_a = nxt_idx;
+                    v.threads[tid].frames.push([mov]cfr);
+                    var _pc: int = vm::push_call_frame(v, tid, cfn, [bor]mc.args, mbase, 1, false) || on(e) { return ret_err(e); };
+                    return vm::NativeOutcome::PushedFrame;
+                }
+                * { return ret_one(v, tid, ret_dest, value::Value::Nil); }
+            };
+        }
+        case(BASE_NEXT) {
+            var tbl_id: int = check_table_arg([bor]v, tid, base, argc, 0, "next") || on(e) { return ret_err(e); };
+            var key: value::Value = arg_at([bor]v, tid, base, argc, 1);
+            var np: heap::NextPair = heap::table_next([bor]v, tbl_id, key) || on(e) { return ret_err(e); };
+            if (not np.found) {
+                return ret_one(v, tid, ret_dest, value::Value::Nil);
+            };
+            return ret_two(v, tid, ret_dest, np.key, np.value);
+        }
+        case(BASE_PAIRS) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'pairs' (value expected)"); };
+            var target: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var mm: value::Value = vm::get_meta_field([bor]v, [bor]target, value::MM_PAIRS);
+            if (not value::is_nil([bor]mm)) {
+                var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+                var mbase: int = .len(v.threads[tid].stack);
+                var[mut] cfr: heap::CallFrame = heap::default_frame();
+                cfr.kind = heap::FRAME_META_CONT;
+                cfr.cont_op = vm::CONT_PAIRS;
+                cfr.base = mbase;
+                cfr.return_dest = ret_dest;
+                cfr.cont_a = exp_ret;
+                v.threads[tid].frames.push([mov]cfr);
+                var pargs: vec[value::Value] = { target };
+                var _pc: int = vm::push_call_frame(v, tid, mm, [bor]pargs, mbase, 4, false) || on(e) { return ret_err(e); };
+                return vm::NativeOutcome::PushedFrame;
+            };
+            var next_k: int = heap::intern_str(v, "next");
+            var glob_id: int = v.globals_table;
+            var next_fn: value::Value = heap::table_raw_get_str([bor]v, glob_id, next_k);
+            var out: vec[value::Value] = { next_fn, target, value::Value::Nil };
+            return ret_vals(v, tid, ret_dest, [bor]out);
+        }
+        case(BASE_PCALL) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'pcall' (value expected)"); };
+            var[mut] pc_depth: int = 0;
+            var fl_pc: int = .len(v.threads[tid].frames);
+            var[mut] fi_pc: int = 0;
+            while (fi_pc < fl_pc) {
+                var fk_pc: int = v.threads[tid].frames[fi_pc].kind;
+                if (fk_pc == heap::FRAME_PCALL or fk_pc == heap::FRAME_XPCALL) { pc_depth = pc_depth + 1; };
+                fi_pc = fi_pc + 1;
+            };
+            if (pc_depth >= 200) {
+                var esid_ovf: int = heap::intern_str(v, "C stack overflow");
+                return ret_two(v, tid, ret_dest, value::Value::Bool(false), value::Value::Str(esid_ovf));
+            };
+            var func_v: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var[mut] cargs: vec[value::Value] = {};
+            var[mut] i: int = 1;
+            while (i < argc) {
+                cargs.push(v.threads[tid].stack[base + i]);
+                i = i + 1;
+            };
+            var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+            var call_slot: int = .len(v.threads[tid].stack);
+            var[mut] pfr: heap::CallFrame = heap::default_frame();
+            pfr.kind = heap::FRAME_PCALL;
+            pfr.base = call_slot;
+            pfr.return_dest = ret_dest;
+            pfr.expected_results = exp_ret;
+            v.threads[tid].frames.push([mov]pfr);
+            var _pc: int = vm::push_call_frame(v, tid, func_v, [bor]cargs, call_slot, value::VAR_MULTI, false) || on(emsg) {
+                var _pop2: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+                var esid: int = heap::intern_str(v, emsg);
+                var fail_out: vec[value::Value] = { value::Value::Bool(false), value::Value::Str(esid) };
+                vm::deliver_results(v, tid, [bor]fail_out, ret_dest, exp_ret);
+                return vm::NativeOutcome::PushedFrame;
+            };
+            return vm::NativeOutcome::PushedFrame;
+        }
+        case(BASE_XPCALL) {
+            if (argc < 2) { return ret_err("bad argument #2 to 'xpcall' (function expected)"); };
+            var[mut] xp_depth: int = 0;
+            var fl_xp: int = .len(v.threads[tid].frames);
+            var[mut] fi_xp: int = 0;
+            while (fi_xp < fl_xp) {
+                var fk_xp: int = v.threads[tid].frames[fi_xp].kind;
+                if (fk_xp == heap::FRAME_PCALL or fk_xp == heap::FRAME_XPCALL) { xp_depth = xp_depth + 1; };
+                fi_xp = fi_xp + 1;
+            };
+            if (xp_depth >= 200) {
+                var esid_ovf: int = heap::intern_str(v, "C stack overflow");
+                return ret_two(v, tid, ret_dest, value::Value::Bool(false), value::Value::Str(esid_ovf));
+            };
+            var func_v: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var msgh_v: value::Value = arg_at([bor]v, tid, base, argc, 1);
+            when([bor]msgh_v) {
+                is(value::Value::Closure(_)) {}
+                is(value::Value::Native(_)) {}
+                * { return ret_err("bad argument #2 to 'xpcall' (function expected, got " + value::type_name([bor]msgh_v) + ")"); }
+            };
+            var[mut] cargs: vec[value::Value] = {};
+            var[mut] i: int = 2;
+            while (i < argc) {
+                cargs.push(v.threads[tid].stack[base + i]);
+                i = i + 1;
+            };
+            var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+            var call_slot: int = .len(v.threads[tid].stack);
+            var[mut] pfr: heap::CallFrame = heap::default_frame();
+            pfr.kind = heap::FRAME_XPCALL;
+            pfr.base = call_slot;
+            pfr.return_dest = ret_dest;
+            pfr.expected_results = exp_ret;
+            pfr.cont_val = msgh_v;
+            pfr.cont_a = 10;
+            v.threads[tid].frames.push([mov]pfr);
+            var _pc: int = vm::push_call_frame(v, tid, func_v, [bor]cargs, call_slot, value::VAR_MULTI, false) || on(emsg) {
+                return ret_err(emsg);
+            };
+            return vm::NativeOutcome::PushedFrame;
+        }
+        case(BASE_PRINT) {
+            var[mut] args: vec[value::Value] = {};
+            args.reserve(argc);
+            var[mut] i: int = 0;
+            while (i < argc) {
+                args.push(v.threads[tid].stack[base + i]);
+                i = i + 1;
+            };
+            return base_print_run(v, tid, native_id, ret_dest, exp_ret, [mov]args, 0, "", false);
+        }
+        case(BASE_RAWEQUAL) {
+            if (argc < 2) { return ret_err("bad argument #2 to 'rawequal' (value expected)"); };
+            var a: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var b: value::Value = arg_at([bor]v, tid, base, argc, 1);
+            var eq_res: bol = heap::rawequal_val([bor]v, [bor]a, [bor]b);
+            return ret_one(v, tid, ret_dest, value::Value::Bool(eq_res));
+        }
+        case(BASE_RAWGET) {
+            var tbl_id: int = check_table_arg([bor]v, tid, base, argc, 0, "rawget") || on(e) { return ret_err(e); };
+            if (argc < 2) { return ret_err("bad argument #2 to 'rawget' (value expected)"); };
+            var k: value::Value = arg_at([bor]v, tid, base, argc, 1);
+            var res: value::Value = heap::table_raw_get([bor]v, tbl_id, k);
+            return ret_one(v, tid, ret_dest, res);
+        }
+        case(BASE_RAWSET) {
+            var tbl_id: int = check_table_arg([bor]v, tid, base, argc, 0, "rawset") || on(e) { return ret_err(e); };
+            if (argc < 3) { return ret_err("bad argument #3 to 'rawset' (value expected)"); };
+            var k: value::Value = arg_at([bor]v, tid, base, argc, 1);
+            var vv: value::Value = arg_at([bor]v, tid, base, argc, 2);
+            var _s: int = heap::table_raw_set(v, tbl_id, k, vv) || on(e) { return ret_err(e); };
+            return ret_one(v, tid, ret_dest, value::Value::Table(tbl_id));
+        }
+        case(BASE_RAWLEN) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'rawlen' (table or string expected)"); };
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            when([bor]av) {
+                is(value::Value::Str(sid)) {
+                    var slen: int = .len(v.strings[sid].bytes);
+                    return ret_one(v, tid, ret_dest, value::Value::Int(slen));
+                }
+                is(value::Value::Table(tbl_id)) {
+                    var tlen: int = heap::table_raw_len([bor]v, tbl_id);
+                    return ret_one(v, tid, ret_dest, value::Value::Int(tlen));
+                }
+                * { return ret_err("bad argument #1 to 'rawlen' (table or string expected, got " + value::type_name([bor]av) + ")"); }
+            };
+        }
+        case(BASE_SELECT) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'select' (number or '#' expected)"); };
+            var first: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var[mut] is_hash: bol = false;
+            when([bor]first) {
+                is(value::Value::Str(sid)) {
+                    if (.len(v.strings[sid].bytes) >= 1 and value::u8_to_int(v.strings[sid].bytes[0]) == 35) {
+                        is_hash = true;
+                    };
+                }
+                * {}
+            };
+            if (is_hash) {
+                return ret_one(v, tid, ret_dest, value::Value::Int(argc - 1));
+            };
+            var idx_in: int = check_int_arg([bor]v, tid, base, argc, 0, "select") || on(e) { return ret_err(e); };
+            var nrest: int = argc - 1;
+            var[mut] idx: int = idx_in;
+            if (idx < 0) {
+                idx = nrest + idx + 1;
+                if (idx < 1) { return ret_err("bad argument #1 to 'select' (index out of range)"); };
+            } else if (idx == 0) {
+                return ret_err("bad argument #1 to 'select' (index out of range)");
+            };
+            var[mut] out: vec[value::Value] = {};
+            var[mut] i: int = idx;
+            while (i <= nrest) {
+                out.push(v.threads[tid].stack[base + i]);
+                i = i + 1;
+            };
+            return ret_vals(v, tid, ret_dest, [bor]out);
+        }
+        case(BASE_TONUMBER) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'tonumber' (value expected)"); };
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            if (argc >= 2 and not value::is_nil([bor]v.threads[tid].stack[base + 1])) {
+                var b: int = check_int_arg([bor]v, tid, base, argc, 1, "tonumber") || on(e) { return ret_err(e); };
+                if (b < 2 or b > 36) {
+                    return ret_err("bad argument #2 to 'tonumber' (base out of range)");
+                };
+                when([bor]av) {
+                    is(value::Value::Str(sid)) {
+                        var parsed: opt[int] = value::parse_lua_int_base([bor]v.strings[sid].bytes, b);
+                        when(parsed) {
+                            on(iv) { return ret_one(v, tid, ret_dest, value::Value::Int(iv)); }
+                            * { return ret_one(v, tid, ret_dest, value::Value::Nil); }
+                        };
+                    }
+                    * { return ret_err("bad argument #1 to 'tonumber' (string expected, got " + value::type_name([bor]av) + ")"); }
+                };
+            };
+            var num: opt[value::Value] = vm::coerce_numeric([bor]v, [bor]av);
+            when(num) {
+                on(nv) { return ret_one(v, tid, ret_dest, nv); }
+                * { return ret_one(v, tid, ret_dest, value::Value::Nil); }
+            };
+        }
+        case(BASE_TOSTRING) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'tostring' (value expected)"); };
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var mm: value::Value = vm::get_meta_field([bor]v, [bor]av, value::MM_TOSTRING);
+            if (not value::is_nil([bor]mm)) {
+                var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+                var mbase: int = .len(v.threads[tid].stack);
+                var[mut] cfr: heap::CallFrame = heap::default_frame();
+                cfr.kind = heap::FRAME_META_CONT;
+                cfr.cont_op = vm::CONT_TOSTRING;
+                cfr.base = mbase;
+                cfr.return_dest = ret_dest;
+                cfr.cont_a = exp_ret;
+                v.threads[tid].frames.push([mov]cfr);
+                var targs: vec[value::Value] = { av };
+                var _pc: int = vm::push_call_frame(v, tid, mm, [bor]targs, mbase, 1, false) || on(e) { return ret_err(e); };
+                return vm::NativeOutcome::PushedFrame;
+            };
+            var s: str = vm::value_to_string_raw([bor]v, [bor]av);
+            var sid: int = heap::intern_str(v, s);
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        case(BASE_TYPE) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'type' (value expected)"); };
+            var av: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var sid: int = heap::intern_str(v, value::type_name([bor]av));
+            return ret_one(v, tid, ret_dest, value::Value::Str(sid));
+        }
+        case(BASE_WARN) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'warn' (string expected)"); };
+            var first: str = check_str_arg(v, tid, base, argc, 0, "warn") || on(e) { return ret_err(e); };
+            if (argc == 1 and std::strn::starts_with(first, "@")) {
+                if (first == "@off") { v.warnings_on = false; }
+                else if (first == "@on") { v.warnings_on = true; };
+                return ret_none();
+            };
+            var[mut] msg: str = first;
+            var[mut] i: int = 1;
+            while (i < argc) {
+                var part: str = check_str_arg(v, tid, base, argc, i, "warn") || on(e) { return ret_err(e); };
+                msg = msg + part;
+                i = i + 1;
+            };
+            vm::emit_warning(v, msg);
+            return ret_none();
+        }
+        case(BASE_LOAD) {
+            if (argc < 1) { return ret_err("bad argument #1 to 'load' (string or function expected)"); };
+            var src_v: value::Value = arg_at([bor]v, tid, base, argc, 0);
+            var[mut] src_bytes: vec[u8] = {};
+            var[mut] default_name: str = "=(load)";
+            when([bor]src_v) {
+                is(value::Value::Str(sid)) {
+                    src_bytes = v.strings[sid].bytes;
+                    default_name = heap::str_to_str([bor]v, sid);
+                }
+                * { return ret_err("bad argument #1 to 'load' (string expected, got " + value::type_name([bor]src_v) + ")"); }
+            };
+            var[mut] chunk_name: str = default_name;
+            if (argc >= 2 and not value::is_nil([bor]v.threads[tid].stack[base + 1])) {
+                chunk_name = check_str_arg(v, tid, base, argc, 1, "load") || on(e) { return ret_err(e); };
+            };
+            var[mut] mode: str = "t";
+            if (argc >= 3 and not value::is_nil([bor]v.threads[tid].stack[base + 2])) {
+                mode = check_str_arg(v, tid, base, argc, 2, "load") || on(e) { return ret_err(e); };
+            };
+            var is_bin: bol = .len(src_bytes) >= 1 and value::u8_to_int(src_bytes[0]) == 27;
+            if (is_bin and v.functional) {
+                return ret_err("binary chunks are not allowed in functional mode");
+            };
+            if (is_bin and std::strn::find(mode, "b") < 0) {
+                return ret_err("attempt to load a binary chunk (mode is '" + mode + "')");
+            };
+            if (not is_bin and std::strn::find(mode, "t") < 0) {
+                return ret_err("attempt to load a text chunk (mode is '" + mode + "')");
+            };
+            var[mut] env_val: value::Value = value::Value::Table(v.globals_table);
+            if (argc >= 4) {
+                env_val = arg_at([bor]v, tid, base, argc, 3);
+            };
+            var cid: int = compiler::load_chunk(v, [bor]src_bytes, chunk_name, mode, env_val) || on(err) {
+                var[mut] emsg: str = err.msg;
+                if (err.line > 0 and std::strn::find(emsg, "line ") != 0) {
+                    emsg = "line " + std::fmt::int_to_str(err.line) + ": " + emsg;
+                };
+                var esid: int = heap::intern_str(v, emsg);
+                return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+            };
+            return ret_one(v, tid, ret_dest, value::Value::Closure(cid));
+        }
+        case(BASE_LOADFILE) {
+            var[mut] fname: str = "";
+            if (argc >= 1 and not value::is_nil([bor]v.threads[tid].stack[base])) {
+                fname = check_str_arg(v, tid, base, argc, 0, "loadfile") || on(e) { return ret_err(e); };
+            };
+            var[mut] mode: str = "bt";
+            if (argc >= 2 and not value::is_nil([bor]v.threads[tid].stack[base + 1])) {
+                mode = check_str_arg(v, tid, base, argc, 1, "loadfile") || on(e) { return ret_err(e); };
+            };
+            var[mut] env_val: value::Value = value::Value::Table(v.globals_table);
+            if (argc >= 3) {
+                env_val = arg_at([bor]v, tid, base, argc, 2);
+            };
+            var[mut] raw: vec[u8] = {};
+            var[mut] cname: str = "=stdin";
+            if (.len(fname) == 0) {
+                raw = .str_bytes(.read_all());
+            } else {
+                var fh: int = std::fs::open_read(fname);
+                if (fh < 0) {
+                    var esid: int = heap::intern_str(v, "cannot open " + fname + ": " + std::os::error());
+                    return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+                };
+                std::fs::close(fh);
+                if (.is_dir(fname)) {
+                    var esid: int = heap::intern_str(v, "cannot open " + fname + ": Is a directory");
+                    return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+                };
+                raw = .read_bytes(fname);
+                if (.os_error_kind() != 0) {
+                    var esid: int = heap::intern_str(v, "cannot open " + fname + ": " + .os_error());
+                    return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+                };
+                cname = "@" + fname;
+            };
+            var cid: int = compiler::load_chunk(v, [bor]raw, cname, mode, env_val) || on(err) {
+                var esid: int = heap::intern_str(v, err.msg);
+                return ret_two(v, tid, ret_dest, value::Value::Nil, value::Value::Str(esid));
+            };
+            return ret_one(v, tid, ret_dest, value::Value::Closure(cid));
+        }
+        case(BASE_DOFILE) {
+            var[mut] fname: str = "";
+            if (argc >= 1 and not value::is_nil([bor]v.threads[tid].stack[base])) {
+                fname = check_str_arg(v, tid, base, argc, 0, "dofile") || on(e) { return ret_err(e); };
+            };
+            var[mut] raw: vec[u8] = {};
+            var[mut] cname: str = "=stdin";
+            if (.len(fname) == 0) {
+                raw = .str_bytes(.read_all());
+            } else {
+                var fh: int = std::fs::open_read(fname);
+                if (fh < 0) {
+                    return ret_err("cannot open " + fname + ": " + std::os::error());
+                };
+                std::fs::close(fh);
+                if (.is_dir(fname)) {
+                    return ret_err("cannot open " + fname + ": Is a directory");
+                };
+                raw = .read_bytes(fname);
+                if (.os_error_kind() != 0) {
+                    return ret_err("cannot open " + fname + ": " + .os_error());
+                };
+                cname = "@" + fname;
+            };
+            var glob_v: value::Value = value::Value::Table(v.globals_table);
+            var cid: int = compiler::load_chunk(v, [bor]raw, cname, "bt", glob_v) || on(err) {
+                return vm::NativeOutcome::Raise(err);
+            };
+            var _pop: opt[heap::CallFrame] = v.threads[tid].frames.pop();
+            var empty: vec[value::Value] = {};
+            var _pc: int = vm::push_call_frame(v, tid, value::Value::Closure(cid), [bor]empty, ret_dest, exp_ret, false) || on(e) {
+                return ret_err(e);
+            };
+            return vm::NativeOutcome::PushedFrame;
+        }
+        * { return ret_err("unknown base function"); }
+    };
+};

@@ -1,0 +1,738 @@
+// Full luna CLI (eval, build, definitions, run, REPL) and flag parser.
+
+use std: pkg = {"std"};
+
+con[exp] VERSION: str = "0.7.1";
+
+fun[exp] version_text(): str = {
+    return "luna " + VERSION;
+};
+
+fun[exp] help_text(): str = {
+    return "usage: luna eval FILE [options]\n"
+    + "       luna build FILE --out DIR [--attr PATH] [--force] [options]\n"
+    + "       luna definitions\n"
+    + "       luna run [FILE] [-e CODE] [-i|--repl]\n\n"
+    + "`eval` evaluates FILE in a pure functional state and prints the result as canonical JSON.\n"
+    + "`build` writes the files the result describes into DIR: a map from relative paths to their\n"
+    + "contents, or to { text = ..., executable = true }. A manifest in DIR records them, so later\n"
+    + "builds replace and remove only files luna wrote.\n"
+    + "`definitions` prints lua-language-server definitions for lib, inputs, import, read_file and\n"
+    + "read_dir.\n"
+    + "`run` executes a full Lua 5.4 script, `-e` snippet, or interactive REPL.\n\n"
+    + "build options:\n"
+    + "  --out DIR              the directory to write into\n"
+    + "  --attr PATH            build the files at PATH in the result, such as home.files\n"
+    + "  --force                replace files luna did not write\n\n"
+    + "options:\n"
+    + "  --json                 print JSON (the default)\n"
+    + "  --pretty               indent the JSON\n"
+    + "  --format FORMAT        print json, toml, yaml or ini\n"
+    + "  --raw                  print a string result as it is, without quotes or a newline\n"
+    + "  --input NAME=JSON      add an input, read as JSON\n"
+    + "  --input-string NAME=TEXT\n"
+    + "                         add an input, taken as a string\n"
+    + "  --inputs FILE          add every field of a JSON object as inputs\n"
+    + "  --api NAME             expose a recorded API as the global NAME\n"
+    + "  --record PATH          record calls to the API function at PATH, e.g. env.set\n"
+    + "  --returning PATH=JSON  an API function at PATH that returns JSON\n"
+    + "  --value PATH=JSON      a plain API value at PATH\n"
+    + "  --schema FILE          check and normalise the result against a lib.types schema\n"
+    + "  --cache DIR            reuse results whose sources and inputs are unchanged\n"
+    + "  --root DIR             the directory imports resolve in (default: FILE's directory)\n"
+    + "  --fuel N               the most VM instructions the evaluation may run\n"
+    + "  --memory BYTES         the most bytes the evaluation may allocate\n"
+    + "  --declarations         print {\"value\", \"declarations\"} instead of the value\n"
+    + "  --hash                 print the input and output hashes instead of the value\n"
+    + "  --files                print every file read, with the SHA-256 of its contents";
+};
+
+typ SplitPair: rec = {
+    left: str,
+    right: str,
+};
+
+fun split_eq(arg: str, flag: str): SplitPair / str = {
+    var pos: int = std::strn::find(arg, "=");
+    if (pos < 0) {
+        report flag + " expects NAME=VALUE, got '" + arg + "'";
+    };
+    var l: str = .str_sub(arg, 0, pos);
+    var r: str = .str_sub(arg, pos + 1, .len(arg) - pos - 1);
+    return { left = l, right = r };
+};
+
+pro parse_json_flag(text: str, flag: str): functional::DataStore / str = {
+    var[mut] failed: bol = false;
+    var[mut] emsg: str = "";
+    var empty_ds: functional::DataStore = functional::new_data_store();
+    var ds: functional::DataStore = functional::data_from_json(text) || on(e) {
+        failed = true;
+        emsg = flag + ": " + functional::format_data_err([bor]e);
+        empty_ds
+    };
+    if (failed) { report emsg; };
+    return ds;
+};
+
+fun parse_nonneg_int(text: str, msg: str): int / str = {
+    var b: vec[u8] = .str_bytes(text);
+    var n: int = .len(b);
+    if (n == 0) { report msg; };
+    var[mut] acc: int = 0;
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = value::u8_to_int(b[i]);
+        if (c < 48 or c > 57) { report msg; };
+        var d: int = c - 48;
+        if (acc > (value::INT_MAX - d) / 10) { report msg; };
+        acc = acc * 10 + d;
+        i = i + 1;
+    };
+    return acc;
+};
+
+typ CliInput: rec = {
+    key: str,
+    val: functional::DataStore,
+};
+
+pro run_eval_or_build(args[bor]: vec[str], is_build: bol): int = {
+    var[mut] opts: functional::EvalOptions = functional::default_eval_options();
+    var[mut] cli_inputs: vec[CliInput] = {};
+    var[mut] has_file: bol = false;
+    var[mut] file_path: str = "";
+    var[mut] pretty: bol = false;
+    var[mut] format: str = "json";
+    var[mut] raw: bol = false;
+    var[mut] declarations: bol = false;
+    var[mut] hash_flag: bol = false;
+    var[mut] files_flag: bol = false;
+    var[mut] has_out: bol = false;
+    var[mut] out_dir: str = "";
+    var[mut] has_attr: bol = false;
+    var[mut] attr_path: str = "";
+    var[mut] force: bol = false;
+
+    var argc: int = .len(args);
+    var[mut] idx: int = 1;
+    while (idx < argc) {
+        var arg: str = args[idx];
+        idx = idx + 1;
+        if (arg == "--json") {
+            format = "json";
+        } else if (arg == "--pretty") {
+            pretty = true;
+        } else if (arg == "--raw") {
+            raw = true;
+        } else if (arg == "--declarations") {
+            declarations = true;
+        } else if (arg == "--hash") {
+            hash_flag = true;
+        } else if (arg == "--files") {
+            files_flag = true;
+        } else if (arg == "--force" and is_build) {
+            force = true;
+        } else if (arg == "--format") {
+            if (idx >= argc) { std::io::write_err("luna: --format expects a value\n"); return 2; };
+            var fv: str = args[idx]; idx = idx + 1;
+            if (fv != "json" and fv != "toml" and fv != "yaml" and fv != "ini") {
+                std::io::write_err("luna: --format expects json, toml, yaml or ini, got '" + fv + "'\n");
+                return 2;
+            };
+            format = fv;
+        } else if (arg == "--out" and is_build) {
+            if (idx >= argc) { std::io::write_err("luna: --out expects a value\n"); return 2; };
+            has_out = true; out_dir = args[idx]; idx = idx + 1;
+        } else if (arg == "--attr" and is_build) {
+            if (idx >= argc) { std::io::write_err("luna: --attr expects a value\n"); return 2; };
+            has_attr = true; attr_path = args[idx]; idx = idx + 1;
+        } else if (arg == "--input") {
+            if (idx >= argc) { std::io::write_err("luna: --input expects a value\n"); return 2; };
+            var av: str = args[idx]; idx = idx + 1;
+            var[mut] sf: bol = false; var[mut] se: str = "";
+            var empty_sp: SplitPair = { left = "", right = "" };
+            var sp: SplitPair = split_eq(av, "--input") || on(e) { sf = true; se = e; empty_sp };
+            if (sf) { std::io::write_err("luna: " + se + "\n"); return 2; };
+            var jds: functional::DataStore = parse_json_flag(sp.right, "--input") || on(e) {
+                sf = true; se = e; functional::new_data_store()
+            };
+            if (sf) { std::io::write_err("luna: " + se + "\n"); return 2; };
+            var ci: CliInput = { key = sp.left, val = [mov]jds };
+            cli_inputs.push([mov]ci);
+        } else if (arg == "--input-string") {
+            if (idx >= argc) { std::io::write_err("luna: --input-string expects a value\n"); return 2; };
+            var av: str = args[idx]; idx = idx + 1;
+            var[mut] sf: bol = false; var[mut] se: str = "";
+            var empty_sp: SplitPair = { left = "", right = "" };
+            var sp: SplitPair = split_eq(av, "--input-string") || on(e) { sf = true; se = e; empty_sp };
+            if (sf) { std::io::write_err("luna: " + se + "\n"); return 2; };
+            var[mut] sds: functional::DataStore = functional::new_data_store();
+            sds.root = functional::data_add_str([mut, bor]sds, sp.right);
+            var ci: CliInput = { key = sp.left, val = [mov]sds };
+            cli_inputs.push([mov]ci);
+        } else if (arg == "--inputs") {
+            if (idx >= argc) { std::io::write_err("luna: --inputs expects a value\n"); return 2; };
+            var ipath: str = args[idx]; idx = idx + 1;
+            var ih: int = std::fs::open_read(ipath);
+            if (ih < 0) {
+                std::io::write_err("luna: " + ipath + ": " + std::os::error() + "\n");
+                return 2;
+            };
+            std::fs::close(ih);
+            if (.is_dir(ipath)) {
+                std::io::write_err("luna: " + ipath + ": Is a directory\n");
+                return 2;
+            };
+            var raw_b: vec[u8] = .read_bytes(ipath);
+            if (std::os::failed()) {
+                std::io::write_err("luna: " + ipath + ": " + std::os::error() + "\n");
+                return 2;
+            };
+            if (.utf8_prefix_len(raw_b) != .len(raw_b)) {
+                std::io::write_err("luna: " + ipath + ": file is not valid UTF-8\n");
+                return 2;
+            };
+            var text: str = .str_from_bytes(raw_b);
+            var[mut] sf: bol = false; var[mut] se: str = "";
+            var jds: functional::DataStore = parse_json_flag(text, "--inputs") || on(e) {
+                sf = true; se = e; functional::new_data_store()
+            };
+            if (sf) { std::io::write_err("luna: " + se + "\n"); return 2; };
+            var jroot: int = jds.root;
+            if (jroot < 0 or jds.nodes[jroot].kind != functional::DATA_MAP) {
+                std::io::write_err("luna: " + ipath + ": --inputs expects a JSON object\n");
+                return 2;
+            };
+            var pn: int = .len(jds.nodes[jroot].pairs);
+            var[mut] pi: int = 0;
+            while (pi < pn) {
+                var kid: int = jds.nodes[jroot].pairs[pi].key;
+                var vid: int = jds.nodes[jroot].pairs[pi].val;
+                var kopt: opt[str] = functional::data_as_utf8([bor]jds, kid);
+                var[mut] ks: str = "";
+                when(kopt) { on(s) { ks = s; } * { } };
+                var[mut] sub: functional::DataStore = functional::new_data_store();
+                sub.root = functional::data_clone_into([mut, bor]sub, [bor]jds, vid);
+                var ci: CliInput = { key = ks, val = [mov]sub };
+                cli_inputs.push([mov]ci);
+                pi = pi + 1;
+            };
+        } else if (arg == "--api") {
+            if (idx >= argc) { std::io::write_err("luna: --api expects a value\n"); return 2; };
+            opts.has_api = true; opts.api_name = args[idx]; idx = idx + 1;
+        } else if (arg == "--record") {
+            if (idx >= argc) { std::io::write_err("luna: --record expects a value\n"); return 2; };
+            functional::api_record([mut, bor]opts.api, args[idx]); idx = idx + 1;
+        } else if (arg == "--returning") {
+            if (idx >= argc) { std::io::write_err("luna: --returning expects a value\n"); return 2; };
+            var av: str = args[idx]; idx = idx + 1;
+            var[mut] sf: bol = false; var[mut] se: str = "";
+            var empty_sp: SplitPair = { left = "", right = "" };
+            var sp: SplitPair = split_eq(av, "--returning") || on(e) { sf = true; se = e; empty_sp };
+            if (sf) { std::io::write_err("luna: " + se + "\n"); return 2; };
+            var jds: functional::DataStore = parse_json_flag(sp.right, "--returning") || on(e) {
+                sf = true; se = e; functional::new_data_store()
+            };
+            if (sf) { std::io::write_err("luna: " + se + "\n"); return 2; };
+            functional::api_returning([mut, bor]opts.api, sp.left, [mov]jds);
+        } else if (arg == "--value") {
+            if (idx >= argc) { std::io::write_err("luna: --value expects a value\n"); return 2; };
+            var av: str = args[idx]; idx = idx + 1;
+            var[mut] sf: bol = false; var[mut] se: str = "";
+            var empty_sp: SplitPair = { left = "", right = "" };
+            var sp: SplitPair = split_eq(av, "--value") || on(e) { sf = true; se = e; empty_sp };
+            if (sf) { std::io::write_err("luna: " + se + "\n"); return 2; };
+            var jds: functional::DataStore = parse_json_flag(sp.right, "--value") || on(e) {
+                sf = true; se = e; functional::new_data_store()
+            };
+            if (sf) { std::io::write_err("luna: " + se + "\n"); return 2; };
+            functional::api_value([mut, bor]opts.api, sp.left, [mov]jds);
+        } else if (arg == "--schema") {
+            if (idx >= argc) { std::io::write_err("luna: --schema expects a value\n"); return 2; };
+            opts.has_schema = true; opts.schema_path = args[idx]; idx = idx + 1;
+        } else if (arg == "--cache") {
+            if (idx >= argc) { std::io::write_err("luna: --cache expects a value\n"); return 2; };
+            opts.has_cache = true; opts.cache_dir = args[idx]; idx = idx + 1;
+        } else if (arg == "--root") {
+            if (idx >= argc) { std::io::write_err("luna: --root expects a value\n"); return 2; };
+            opts.has_root = true; opts.root_dir = args[idx]; idx = idx + 1;
+        } else if (arg == "--fuel") {
+            if (idx >= argc) { std::io::write_err("luna: --fuel expects a value\n"); return 2; };
+            var[mut] pf: bol = false; var[mut] pe: str = "";
+            var fval: int = parse_nonneg_int(args[idx], "--fuel expects a number") || on(e) {
+                pf = true; pe = e; 0
+            };
+            if (pf) { std::io::write_err("luna: " + pe + "\n"); return 2; };
+            opts.fuel = fval; idx = idx + 1;
+        } else if (arg == "--memory") {
+            if (idx >= argc) { std::io::write_err("luna: --memory expects a value\n"); return 2; };
+            var[mut] pf: bol = false; var[mut] pe: str = "";
+            var mval: int = parse_nonneg_int(args[idx], "--memory expects a number of bytes") || on(e) {
+                pf = true; pe = e; 0
+            };
+            if (pf) { std::io::write_err("luna: " + pe + "\n"); return 2; };
+            opts.has_memory = true; opts.memory_limit = mval; idx = idx + 1;
+        } else if (std::strn::starts_with(arg, "--")) {
+            std::io::write_err("luna: unknown option '" + arg + "'\n\n" + help_text() + "\n");
+            return 2;
+        } else if (not has_file) {
+            has_file = true;
+            file_path = arg;
+        } else {
+            std::io::write_err("luna: unexpected argument '" + arg + "'\n");
+            return 2;
+        };
+    };
+
+    if (not has_file) {
+        std::io::write_err("luna: expected a FILE\n\n" + help_text() + "\n");
+        return 2;
+    };
+    if (is_build and not has_out) {
+        std::io::write_err("luna: build expects --out DIR\n");
+        return 2;
+    };
+
+    if (.len(cli_inputs) > 0) {
+        var[mut] inp_ds: functional::DataStore = functional::new_data_store();
+        var[mut] pairs: vec[functional::DataPair] = {};
+        var n_in: int = .len(cli_inputs);
+        var[mut] ii: int = 0;
+        while (ii < n_in) {
+            var kid: int = functional::data_add_str([mut, bor]inp_ds, cli_inputs[ii].key);
+            var vr: int = cli_inputs[ii].val.root;
+            var vid: int = functional::data_clone_into([mut, bor]inp_ds, [bor]cli_inputs[ii].val, vr);
+            var dp: functional::DataPair = { key = kid, val = vid };
+            pairs.push([mov]dp);
+            ii = ii + 1;
+        };
+        var[mut] ifail: bol = false; var[mut] ierr: str = "";
+        var iroot: int = functional::data_add_map([mut, bor]inp_ds, [mov]pairs, "") || on(e) {
+            ifail = true; ierr = functional::format_data_err([bor]e); -1
+        };
+        if (ifail) {
+            std::io::write_err("luna: inputs: " + ierr + "\n");
+            return 2;
+        };
+        inp_ds.root = iroot;
+        opts.inputs = [mov]inp_ds;
+    };
+
+    var[mut] ev_fail: bol = false;
+    var[mut] ev_err: str = "";
+    var empty_ev: functional::Evaluated = {
+        value = functional::new_data_store(),
+        declarations = functional::new_data_store(),
+        files = {},
+        input_hash = "",
+        output_hash = "",
+        cached = false,
+    };
+    var ev: functional::Evaluated = functional::evaluate(file_path, [bor]opts) || on(e) {
+        ev_fail = true;
+        ev_err = e;
+        empty_ev
+    };
+    if (ev_fail) {
+        std::io::write_err("luna: " + ev_err + "\n");
+        return 1;
+    };
+
+    if (is_build) {
+        var[mut] target_nid: int = ev.value.root;
+        if (has_attr) {
+            var[mut] afail: bol = false; var[mut] aerr: str = "";
+            target_nid = functional::data_nav_attr([bor]ev.value, target_nid, attr_path) || on(e) {
+                afail = true; aerr = e; -1
+            };
+            if (afail) {
+                std::io::write_err("luna: --attr: " + aerr + "\n");
+                return 1;
+            };
+        };
+        var[mut] wfail: bol = false;
+        var[mut] werr: str = "";
+        var empty_w: functional::Written = { written = {}, unchanged = {}, removed = {}, kept = {} };
+        var wr: functional::Written = functional::write_files([bor]ev.value, target_nid, out_dir, force) || on(e) {
+            wfail = true;
+            werr = e;
+            empty_w
+        };
+        if (wfail) {
+            std::io::write_err("luna: " + werr + "\n");
+            return 1;
+        };
+        var[mut] wi: int = 0;
+        while (wi < .len(wr.written)) {
+            std::io::write("+ " + wr.written[wi] + "\n");
+            wi = wi + 1;
+        };
+        wi = 0;
+        while (wi < .len(wr.removed)) {
+            std::io::write("- " + wr.removed[wi] + "\n");
+            wi = wi + 1;
+        };
+        wi = 0;
+        while (wi < .len(wr.kept)) {
+            std::io::write("kept, changed since written: " + wr.kept[wi] + "\n");
+            wi = wi + 1;
+        };
+        return 0;
+    };
+
+    if (raw) {
+        var vr: int = ev.value.root;
+        if (vr < 0 or ev.value.nodes[vr].kind != functional::DATA_STR) {
+            std::io::write_err("luna: --raw needs the configuration to return a string\n");
+            return 1;
+        };
+        var raw_out: vec[u8] = ev.value.nodes[vr].bytes;
+        var[mut] wpos: int = 0;
+        var wlen: int = .len(raw_out);
+        while (wpos < wlen) {
+            var chunk: vec[u8] = value::bytes_slice([bor]raw_out, wpos, wlen);
+            var nwr: int = std::unix::write(1, [mov]chunk);
+            if (nwr <= 0) {
+                std::io::write_err("luna: write failed\n");
+                return 1;
+            };
+            wpos = wpos + nwr;
+        };
+        return 0;
+    };
+
+    var[mut] out_ds: functional::DataStore = functional::new_data_store();
+    var[mut] mfail: bol = false; var[mut] merr: str = "";
+    if (hash_flag) {
+        var k_c: int = functional::data_add_str([mut, bor]out_ds, "cached");
+        var v_c: int = functional::data_add_bool([mut, bor]out_ds, ev.cached);
+        var k_i: int = functional::data_add_str([mut, bor]out_ds, "input");
+        var v_i: int = functional::data_add_str([mut, bor]out_ds, ev.input_hash);
+        var k_o: int = functional::data_add_str([mut, bor]out_ds, "output");
+        var v_o: int = functional::data_add_str([mut, bor]out_ds, ev.output_hash);
+        var[mut] mp: vec[functional::DataPair] = {};
+        var p1: functional::DataPair = { key = k_c, val = v_c }; mp.push([mov]p1);
+        var p2: functional::DataPair = { key = k_i, val = v_i }; mp.push([mov]p2);
+        var p3: functional::DataPair = { key = k_o, val = v_o }; mp.push([mov]p3);
+        out_ds.root = functional::data_add_map([mut, bor]out_ds, [mov]mp, "") || on(e) {
+            mfail = true; merr = functional::format_data_err([bor]e); -1
+        };
+    } else if (files_flag) {
+        var[mut] mp: vec[functional::DataPair] = {};
+        var fn_cnt: int = .len(ev.files);
+        var[mut] fi: int = 0;
+        while (fi < fn_cnt) {
+            var kf: int = functional::data_add_str([mut, bor]out_ds, ev.files[fi].name);
+            var vf: int = functional::data_add_str([mut, bor]out_ds, ev.files[fi].hash);
+            var dp: functional::DataPair = { key = kf, val = vf };
+            mp.push([mov]dp);
+            fi = fi + 1;
+        };
+        out_ds.root = functional::data_add_map([mut, bor]out_ds, [mov]mp, "") || on(e) {
+            mfail = true; merr = functional::format_data_err([bor]e); -1
+        };
+    } else if (declarations) {
+        var k_d: int = functional::data_add_str([mut, bor]out_ds, "declarations");
+        var dr: int = ev.declarations.root;
+        var v_d: int = functional::data_clone_into([mut, bor]out_ds, [bor]ev.declarations, dr);
+        var k_v: int = functional::data_add_str([mut, bor]out_ds, "value");
+        var vr: int = ev.value.root;
+        var v_v: int = functional::data_clone_into([mut, bor]out_ds, [bor]ev.value, vr);
+        var[mut] mp: vec[functional::DataPair] = {};
+        var p1: functional::DataPair = { key = k_d, val = v_d }; mp.push([mov]p1);
+        var p2: functional::DataPair = { key = k_v, val = v_v }; mp.push([mov]p2);
+        out_ds.root = functional::data_add_map([mut, bor]out_ds, [mov]mp, "") || on(e) {
+            mfail = true; merr = functional::format_data_err([bor]e); -1
+        };
+    } else {
+        var vr: int = ev.value.root;
+        out_ds.root = functional::data_clone_into([mut, bor]out_ds, [bor]ev.value, vr);
+    };
+    if (mfail) {
+        std::io::write_err("luna: " + merr + "\n");
+        return 1;
+    };
+
+    var out_r: int = out_ds.root;
+    var[mut] ffail: bol = false; var[mut] ferr2: str = "";
+    var[mut] text: str = "";
+    if (format == "toml") {
+        text = functional::data_to_toml([bor]out_ds, out_r) || on(e) {
+            ffail = true; ferr2 = functional::format_data_err([bor]e); ""
+        };
+    } else if (format == "yaml") {
+        text = functional::data_to_yaml([bor]out_ds, out_r) || on(e) {
+            ffail = true; ferr2 = functional::format_data_err([bor]e); ""
+        };
+    } else if (format == "ini") {
+        text = functional::data_to_ini([bor]out_ds, out_r) || on(e) {
+            ffail = true; ferr2 = functional::format_data_err([bor]e); ""
+        };
+    } else {
+        var jstr: str = functional::data_to_json([bor]out_ds, out_r, pretty) || on(e) {
+            ffail = true; ferr2 = functional::format_data_err([bor]e); ""
+        };
+        text = jstr + "\n";
+    };
+    if (ffail) {
+        std::io::write_err("luna: " + ferr2 + "\n");
+        return 1;
+    };
+    std::io::write(text);
+    return 0;
+};
+
+// Evaluate one REPL buffer: tries `return <code>` first, prints non-empty results, returns 1 if incomplete EOF.
+pro repl_eval_line(v[mut, bor]: heap::Vm, code: str): int = {
+    var g_tid: int = v.globals_table;
+    var expr_bytes: vec[u8] = .str_bytes("return " + code);
+    var[mut] cid: int = 0;
+    var[mut] comp_ok: bol = true;
+    cid = compiler::load_chunk(v, [bor]expr_bytes, "=stdin", "t", value::Value::Table(g_tid)) || on(_e) {
+        comp_ok = false;
+        0
+    };
+    if (not comp_ok) {
+        var stmt_bytes: vec[u8] = .str_bytes(code);
+        var[mut] stmt_ok: bol = true;
+        var[mut] eof_err: bol = false;
+        var[mut] err_msg: str = "";
+        cid = compiler::load_chunk(v, [bor]stmt_bytes, "=stdin", "t", value::Value::Table(g_tid)) || on(err) {
+            stmt_ok = false;
+            eof_err = (err.kind == value::ERR_EOF);
+            err_msg = err.msg;
+            0
+        };
+        if (not stmt_ok) {
+            if (eof_err) { return 1; };
+            std::io::write_err(err_msg + "\n");
+            return 0;
+        };
+    };
+    var empty_args: vec[value::Value] = {};
+    var empty_res: vec[value::Value] = {};
+    var[mut] failed: bol = false;
+    var[mut] ferr: str = "";
+    var res: vec[value::Value] = vm::run_closure(v, cid, [bor]empty_args, stdlib::dispatch_stdlib) || on(err) {
+        failed = true;
+        ferr = err.msg;
+        empty_res
+    };
+    if (failed) {
+        std::io::write_err(ferr + "\n");
+        return 0;
+    };
+    if (.len(res) > 0) {
+        var print_fn: value::Value = heap::table_raw_get_cstr([bor]v, g_tid, "print");
+        if (not value::is_nil([bor]print_fn)) {
+            var _pr: vec[value::Value] = vm::run_callable(v, print_fn, [bor]res, stdlib::dispatch_stdlib) || on(err) {
+                std::io::write_err(err.msg + "\n");
+                empty_res
+            };
+        };
+    };
+    return 0;
+};
+
+pro run_repl(v[mut, bor]: heap::Vm): int = {
+    while (true) {
+        var[mut] prompt: str = "> ";
+        var[mut] buf: str = "";
+        while (true) {
+            std::io::write(prompt);
+            var line: str = .read_line();
+            if (.len(line) == 0 and std::os::failed()) {
+                return 0;
+            };
+            var trimmed: str = std::strn::trim(line);
+            if (.len(line) == 0 and .len(buf) == 0) {
+                return 0;
+            };
+            if (.len(trimmed) > 0) {
+                if (.len(buf) > 0) { buf = buf + "\n" + line; } else { buf = line; };
+            };
+            if (.len(buf) == 0) { break; };
+            var status: int = repl_eval_line(v, buf);
+            if (status == 1 and .len(trimmed) > 0) {
+                prompt = ">> ";
+            } else {
+                break;
+            };
+        };
+    };
+    return 0;
+};
+
+pro run_lua_cmd(args[bor]: vec[str]): int = {
+    var[mut] v: heap::Vm = stdlib::new_full_vm();
+    var[mut] eval_snippets: vec[str] = {};
+    var[mut] has_file: bol = false;
+    var[mut] file_path: str = "";
+    var[mut] want_repl: bol = false;
+    var[mut] script_args: vec[str] = {};
+
+    var argc: int = .len(args);
+    var[mut] i: int = 1;
+    while (i < argc) {
+        var a: str = args[i];
+        if (has_file) {
+            script_args.push(a);
+            i = i + 1;
+        } else if (a == "-e") {
+            if (i + 1 >= argc) {
+                std::io::write_err("luna: -e expects a Lua chunk\n");
+                return 2;
+            };
+            eval_snippets.push(args[i + 1]);
+            i = i + 2;
+        } else if (a == "-i" or a == "--repl" or a == "-r") {
+            want_repl = true;
+            i = i + 1;
+        } else if (a == "--") {
+            i = i + 1;
+            while (i < argc) {
+                if (not has_file) { has_file = true; file_path = args[i]; }
+                else { script_args.push(args[i]); };
+                i = i + 1;
+            };
+        } else {
+            has_file = true;
+            file_path = a;
+            i = i + 1;
+        };
+    };
+
+    // Populate global `arg` table.
+    var arg_tid: int = heap::table_new([mut, bor]v, .len(script_args), 2);
+    if (has_file) {
+        var fsid: int = heap::intern_str([mut, bor]v, file_path);
+        var _s0: int = heap::table_raw_set([mut, bor]v, arg_tid, value::Value::Int(0), value::Value::Str(fsid)) || on(_e) { 0 };
+    };
+    var[mut] ai: int = 0;
+    while (ai < .len(script_args)) {
+        var asid: int = heap::intern_str([mut, bor]v, script_args[ai]);
+        var _sa: int = heap::table_raw_set([mut, bor]v, arg_tid, value::Value::Int(ai + 1), value::Value::Str(asid)) || on(_e) { 0 };
+        ai = ai + 1;
+    };
+    var g_tid: int = v.globals_table;
+    var arg_key: int = heap::intern_str([mut, bor]v, "arg");
+    var _sg: int = heap::table_raw_set([mut, bor]v, g_tid, value::Value::Str(arg_key), value::Value::Table(arg_tid)) || on(_e) { 0 };
+
+    // Execute `-e` snippets in order.
+    var empty_res: vec[value::Value] = {};
+    var[mut] ei: int = 0;
+    while (ei < .len(eval_snippets)) {
+        var[mut] failed: bol = false;
+        var[mut] is_exit: bol = false;
+        var[mut] exit_rc: int = 0;
+        var[mut] ferr: str = "";
+        var _r: vec[value::Value] = stdlib::run_lua_source([mut, bor]v, eval_snippets[ei], "=(command line)") || on(err) {
+            if (err.kind == value::ERR_EXIT) {
+                is_exit = true;
+                exit_rc = err.exit_code;
+            } else {
+                failed = true;
+                ferr = err.msg;
+            };
+            empty_res
+        };
+        if (is_exit) { return exit_rc; };
+        if (failed) {
+            std::io::write_err("luna: " + ferr + "\n");
+            return 1;
+        };
+        ei = ei + 1;
+    };
+
+    if (has_file) {
+        var fh: int = std::fs::open_read(file_path);
+        if (fh < 0) {
+            std::io::write_err("luna: " + file_path + ": " + std::os::error() + "\n");
+            return 1;
+        };
+        std::fs::close(fh);
+        if (.is_dir(file_path)) {
+            std::io::write_err("luna: " + file_path + ": Is a directory\n");
+            return 1;
+        };
+        var raw_b: vec[u8] = .read_bytes(file_path);
+        if (std::os::failed()) {
+            std::io::write_err("luna: " + file_path + ": " + std::os::error() + "\n");
+            return 1;
+        };
+        var[mut] load_ok: bol = true;
+        var[mut] lerr: str = "";
+        var cid: int = compiler::load_chunk([mut, bor]v, [bor]raw_b, "@" + file_path, "bt", value::Value::Table(g_tid)) || on(err) {
+            load_ok = false;
+            lerr = err.msg;
+            0
+        };
+        if (not load_ok) {
+            std::io::write_err("luna: " + lerr + "\n");
+            return 1;
+        };
+        var[mut] cargs: vec[value::Value] = {};
+        var[mut] ci: int = 0;
+        while (ci < .len(script_args)) {
+            var csid: int = heap::intern_str([mut, bor]v, script_args[ci]);
+            cargs.push(value::Value::Str(csid));
+            ci = ci + 1;
+        };
+        var[mut] failed: bol = false;
+        var[mut] is_exit: bol = false;
+        var[mut] exit_rc: int = 0;
+        var[mut] ferr: str = "";
+        var _r: vec[value::Value] = vm::run_closure([mut, bor]v, cid, [bor]cargs, stdlib::dispatch_stdlib) || on(err) {
+            if (err.kind == value::ERR_EXIT) {
+                is_exit = true;
+                exit_rc = err.exit_code;
+            } else {
+                failed = true;
+                ferr = err.msg;
+            };
+            empty_res
+        };
+        if (is_exit) { return exit_rc; };
+        if (failed) {
+            std::io::write_err("luna: " + ferr + "\n");
+            return 1;
+        };
+    };
+
+    if (want_repl or (not has_file and .len(eval_snippets) == 0)) {
+        return run_repl([mut, bor]v);
+    };
+    return 0;
+};
+
+pro[exp] run_cli(args[bor]: vec[str]): int = {
+    if (.len(args) == 0) {
+        std::io::write_err(help_text() + "\n");
+        return 2;
+    };
+    var cmd: str = args[0];
+    if (cmd == "--help" or cmd == "-h") {
+        std::io::write(help_text() + "\n");
+        return 0;
+    };
+    if (cmd == "--version" or cmd == "-V") {
+        std::io::write(version_text() + "\n");
+        return 0;
+    };
+    if (cmd == "definitions") {
+        std::io::write(functional::functional_definitions_lua());
+        return 0;
+    };
+    if (cmd == "eval") {
+        return run_eval_or_build(args, false);
+    };
+    if (cmd == "build") {
+        return run_eval_or_build(args, true);
+    };
+    if (cmd == "run") {
+        return run_lua_cmd(args);
+    };
+    std::io::write_err("luna: unknown command '" + cmd + "'\n\n" + help_text() + "\n");
+    return 2;
+};

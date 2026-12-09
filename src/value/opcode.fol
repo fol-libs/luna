@@ -1,0 +1,241 @@
+// Register-based VM opcodes matching onix/luna's 43-instruction set.
+
+con[exp] OP_MOVE: int = 0;
+con[exp] OP_LOAD_CONST: int = 1;
+con[exp] OP_LOAD_BOOL: int = 2;
+con[exp] OP_LOAD_NIL: int = 3;
+con[exp] OP_NEW_TABLE: int = 4;
+con[exp] OP_GET_TABLE: int = 5;
+con[exp] OP_SET_TABLE: int = 6;
+con[exp] OP_GET_UPTABLE: int = 7;
+con[exp] OP_SET_UPTABLE: int = 8;
+con[exp] OP_SET_LIST: int = 9;
+con[exp] OP_CALL: int = 10;
+con[exp] OP_TAIL_CALL: int = 11;
+con[exp] OP_RETURN: int = 12;
+con[exp] OP_VARARGS: int = 13;
+con[exp] OP_MARK_TBC: int = 14;
+con[exp] OP_JUMP: int = 15;
+con[exp] OP_TEST: int = 16;
+con[exp] OP_TEST_SET: int = 17;
+con[exp] OP_CLOSURE: int = 18;
+con[exp] OP_NUM_FOR_PREP: int = 19;
+con[exp] OP_NUM_FOR_LOOP: int = 20;
+con[exp] OP_GEN_FOR_CALL: int = 21;
+con[exp] OP_GEN_FOR_LOOP: int = 22;
+con[exp] OP_METHOD: int = 23;
+con[exp] OP_CONCAT: int = 24;
+con[exp] OP_GET_UPVAL: int = 25;
+con[exp] OP_SET_UPVAL: int = 26;
+con[exp] OP_LEN: int = 27;
+con[exp] OP_EQ: int = 28;
+con[exp] OP_LESS: int = 29;
+con[exp] OP_LESS_EQ: int = 30;
+con[exp] OP_NOT: int = 31;
+con[exp] OP_MINUS: int = 32;
+con[exp] OP_ADD: int = 33;
+con[exp] OP_SUB: int = 34;
+con[exp] OP_MUL: int = 35;
+con[exp] OP_DIV: int = 36;
+con[exp] OP_IDIV: int = 37;
+con[exp] OP_MOD: int = 38;
+con[exp] OP_POW: int = 39;
+con[exp] OP_BAND: int = 40;
+con[exp] OP_BOR: int = 41;
+con[exp] OP_BXOR: int = 42;
+con[exp] OP_SHL: int = 43;
+con[exp] OP_SHR: int = 44;
+con[exp] OP_BNOT: int = 45;
+
+// VarCount encoding: -1 = variable (to top of stack), >= 0 = exact count.
+con[exp] VAR_MULTI: int = -1;
+
+// Opcode sum type for jump-table VM dispatch.
+typ[exp] Opcode: ent = {
+    con Move;
+    con LoadConst;
+    con LoadBool;
+    con LoadNil;
+    con NewTable;
+    con GetTable;
+    con SetTable;
+    con GetUptable;
+    con SetUptable;
+    con SetList;
+    con Call;
+    con TailCall;
+    con Return;
+    con Varargs;
+    con MarkTbc;
+    con Jump;
+    con Test;
+    con TestSet;
+    con Closure;
+    con NumForPrep;
+    con NumForLoop;
+    con GenForCall;
+    con GenForLoop;
+    con Method;
+    con Concat;
+    con GetUpval;
+    con SetUpval;
+    con Len;
+    con Eq;
+    con Less;
+    con LessEq;
+    con Not;
+    con Minus;
+    con Add;
+    con Sub;
+    con Mul;
+    con Div;
+    con Idiv;
+    con Mod;
+    con Pow;
+    con Band;
+    con Bor;
+    con Bxor;
+    con Shl;
+    con Shr;
+    con Bnot;
+};
+
+fun[exp] int_to_opcode(code: int): Opcode = {
+    when(code) {
+        case(0) { return Opcode::Move; }
+        case(1) { return Opcode::LoadConst; }
+        case(2) { return Opcode::LoadBool; }
+        case(3) { return Opcode::LoadNil; }
+        case(4) { return Opcode::NewTable; }
+        case(5) { return Opcode::GetTable; }
+        case(6) { return Opcode::SetTable; }
+        case(7) { return Opcode::GetUptable; }
+        case(8) { return Opcode::SetUptable; }
+        case(9) { return Opcode::SetList; }
+        case(10) { return Opcode::Call; }
+        case(11) { return Opcode::TailCall; }
+        case(12) { return Opcode::Return; }
+        case(13) { return Opcode::Varargs; }
+        case(14) { return Opcode::MarkTbc; }
+        case(15) { return Opcode::Jump; }
+        case(16) { return Opcode::Test; }
+        case(17) { return Opcode::TestSet; }
+        case(18) { return Opcode::Closure; }
+        case(19) { return Opcode::NumForPrep; }
+        case(20) { return Opcode::NumForLoop; }
+        case(21) { return Opcode::GenForCall; }
+        case(22) { return Opcode::GenForLoop; }
+        case(23) { return Opcode::Method; }
+        case(24) { return Opcode::Concat; }
+        case(25) { return Opcode::GetUpval; }
+        case(26) { return Opcode::SetUpval; }
+        case(27) { return Opcode::Len; }
+        case(28) { return Opcode::Eq; }
+        case(29) { return Opcode::Less; }
+        case(30) { return Opcode::LessEq; }
+        case(31) { return Opcode::Not; }
+        case(32) { return Opcode::Minus; }
+        case(33) { return Opcode::Add; }
+        case(34) { return Opcode::Sub; }
+        case(35) { return Opcode::Mul; }
+        case(36) { return Opcode::Div; }
+        case(37) { return Opcode::Idiv; }
+        case(38) { return Opcode::Mod; }
+        case(39) { return Opcode::Pow; }
+        case(40) { return Opcode::Band; }
+        case(41) { return Opcode::Bor; }
+        case(42) { return Opcode::Bxor; }
+        case(43) { return Opcode::Shl; }
+        case(44) { return Opcode::Shr; }
+        * { return Opcode::Bnot; }
+    };
+};
+
+fun[exp] opcode_to_int(op: Opcode): int = {
+    when(op) {
+        is(Opcode::Move) { return 0; }
+        is(Opcode::LoadConst) { return 1; }
+        is(Opcode::LoadBool) { return 2; }
+        is(Opcode::LoadNil) { return 3; }
+        is(Opcode::NewTable) { return 4; }
+        is(Opcode::GetTable) { return 5; }
+        is(Opcode::SetTable) { return 6; }
+        is(Opcode::GetUptable) { return 7; }
+        is(Opcode::SetUptable) { return 8; }
+        is(Opcode::SetList) { return 9; }
+        is(Opcode::Call) { return 10; }
+        is(Opcode::TailCall) { return 11; }
+        is(Opcode::Return) { return 12; }
+        is(Opcode::Varargs) { return 13; }
+        is(Opcode::MarkTbc) { return 14; }
+        is(Opcode::Jump) { return 15; }
+        is(Opcode::Test) { return 16; }
+        is(Opcode::TestSet) { return 17; }
+        is(Opcode::Closure) { return 18; }
+        is(Opcode::NumForPrep) { return 19; }
+        is(Opcode::NumForLoop) { return 20; }
+        is(Opcode::GenForCall) { return 21; }
+        is(Opcode::GenForLoop) { return 22; }
+        is(Opcode::Method) { return 23; }
+        is(Opcode::Concat) { return 24; }
+        is(Opcode::GetUpval) { return 25; }
+        is(Opcode::SetUpval) { return 26; }
+        is(Opcode::Len) { return 27; }
+        is(Opcode::Eq) { return 28; }
+        is(Opcode::Less) { return 29; }
+        is(Opcode::LessEq) { return 30; }
+        is(Opcode::Not) { return 31; }
+        is(Opcode::Minus) { return 32; }
+        is(Opcode::Add) { return 33; }
+        is(Opcode::Sub) { return 34; }
+        is(Opcode::Mul) { return 35; }
+        is(Opcode::Div) { return 36; }
+        is(Opcode::Idiv) { return 37; }
+        is(Opcode::Mod) { return 38; }
+        is(Opcode::Pow) { return 39; }
+        is(Opcode::Band) { return 40; }
+        is(Opcode::Bor) { return 41; }
+        is(Opcode::Bxor) { return 42; }
+        is(Opcode::Shl) { return 43; }
+        is(Opcode::Shr) { return 44; }
+        is(Opcode::Bnot) { return 45; }
+    };
+};
+
+// Single VM instruction with optional constant-flag bits kb/kc.
+typ[exp] Op: rec = {
+    code: Opcode,
+    a: int,
+    b: int,
+    c: int,
+    kb: bol,
+    kc: bol,
+};
+
+fun[exp] make_op(code: int, a: int, b: int, c: int): Op = {
+    return { code = int_to_opcode(code), a = a, b = b, c = c, kb = false, kc = false };
+};
+
+fun[exp] make_op_rk(code: int, a: int, b: int, kb: bol, c: int, kc: bol): Op = {
+    return { code = int_to_opcode(code), a = a, b = b, c = c, kb = kb, kc = kc };
+};
+
+// Upvalue descriptor in a compiled prototype.
+typ[exp] UpValDesc: rec = {
+    name: str,
+    is_local: bol,
+    index: int,
+};
+
+// Debug local variable lifetime record.
+typ[exp] DebugLocal: rec = {
+    name: str,
+    reg: int,
+    start_pc: int,
+    end_pc: int,
+};
+
+// Negate an IEEE-754 float by flipping its sign bit (preserving -0.0).
+fun[exp] flt_neg(f: flt): flt = {
+    return .flt_from_bits(.bit_xor(.flt_bits(f), int_min()));
+};

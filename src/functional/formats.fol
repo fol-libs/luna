@@ -1,0 +1,1410 @@
+// TOML, YAML, and INI encoders and TOML 1.0 parser over DataStore.
+
+fun fmt_hex4(cp: int): str = {
+    var digits: str = "0123456789ABCDEF";
+    var d3: str = .str_sub(digits, .bit_and(.shr(cp, 12), 15), 1);
+    var d2: str = .str_sub(digits, .bit_and(.shr(cp, 8), 15), 1);
+    var d1: str = .str_sub(digits, .bit_and(.shr(cp, 4), 15), 1);
+    var d0: str = .str_sub(digits, .bit_and(cp, 15), 1);
+    return "\\u" + d3 + d2 + d1 + d0;
+};
+
+// Double-quoted string escaping controls, DEL, C1 controls, and BOM.
+fun fmt_quote_str(text: str): str = {
+    var bytes: vec[u8] = .str_bytes(text);
+    var n: int = .len(bytes);
+    var[mut] out: vec[u8] = {};
+    out.push(34);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var b: int = value::u8_to_int(bytes[i]);
+        if (b == 34) {
+            out.push(92); out.push(34); i = i + 1;
+        } else if (b == 92) {
+            out.push(92); out.push(92); i = i + 1;
+        } else if (b == 10) {
+            out.push(92); out.push(110); i = i + 1;
+        } else if (b == 13) {
+            out.push(92); out.push(114); i = i + 1;
+        } else if (b == 9) {
+            out.push(92); out.push(116); i = i + 1;
+        } else if (b == 8) {
+            out.push(92); out.push(98); i = i + 1;
+        } else if (b == 12) {
+            out.push(92); out.push(102); i = i + 1;
+        } else if (b < 32 or b == 127) {
+            var esc: vec[u8] = .str_bytes(fmt_hex4(b));
+            var[mut] ei: int = 0;
+            while (ei < .len(esc)) { out.push(esc[ei]); ei = ei + 1; };
+            i = i + 1;
+        } else if (b == 194 and i + 1 < n) {
+            var b2: int = value::u8_to_int(bytes[i + 1]);
+            if (b2 >= 128 and b2 <= 159) {
+                var cp: int = .shl(b - 192, 6) + (b2 - 128);
+                var esc: vec[u8] = .str_bytes(fmt_hex4(cp));
+                var[mut] ei: int = 0;
+                while (ei < .len(esc)) { out.push(esc[ei]); ei = ei + 1; };
+                i = i + 2;
+            } else {
+                out.push(bytes[i]);
+                i = i + 1;
+            };
+        } else if (b == 239 and i + 2 < n and value::u8_to_int(bytes[i + 1]) == 187 and value::u8_to_int(bytes[i + 2]) == 191) {
+            var esc: vec[u8] = .str_bytes("\\uFEFF");
+            var[mut] ei: int = 0;
+            while (ei < .len(esc)) { out.push(esc[ei]); ei = ei + 1; };
+            i = i + 3;
+        } else {
+            out.push(bytes[i]);
+            i = i + 1;
+        };
+    };
+    out.push(34);
+    return .str_from_bytes(out);
+};
+
+fun fmt_utf8_node(ds[bor]: DataStore, nid: int, path: str, format_name: str): str / DataErr = {
+    var maybe: opt[str] = data_as_utf8(ds, nid);
+    var[mut] out: str = "";
+    when(maybe) {
+        on(s) { out = s; }
+        * { report make_data_err(path, format_name + " cannot represent text that is not UTF-8"); }
+    };
+    return out;
+};
+
+fun fmt_float_text(f: flt): str = {
+    if (.is_nan(f)) { return "nan"; };
+    if (.is_inf(f)) {
+        if (f < 0.0) { return "-inf"; };
+        return "inf";
+    };
+    var neg: bol = .ushr(.flt_bits(f), 63) != 0;
+    var[mut] sign: str = "";
+    if (neg) { sign = "-"; };
+    if (f == 0.0) { return sign + "0.0"; };
+    var af: flt = .flt_abs(f);
+    var[mut] exp: int = .flt_to_int(.flt_floor_f(.log10(af)));
+    var[mut] m: flt = af;
+    if (exp > 0) {
+        var[mut] rem: int = exp;
+        while (rem >= 10) { m = m / 10000000000.0; rem = rem - 10; };
+        while (rem > 0) { m = m / 10.0; rem = rem - 1; };
+    } else if (exp < 0) {
+        var[mut] rem: int = 0 - exp;
+        while (rem >= 10) { m = m * 10000000000.0; rem = rem - 10; };
+        while (rem > 0) { m = m * 10.0; rem = rem - 1; };
+    };
+    while (m >= 10.0) { m = m / 10.0; exp = exp + 1; };
+    while (m < 1.0) { m = m * 10.0; exp = exp - 1; };
+
+    var target_bits: int = .flt_bits(f);
+    if (exp >= 16 or exp < -4) {
+        var[mut] prec: int = 0;
+        var[mut] best: str = "";
+        while (prec <= 17) {
+            var[mut] ms: str = std::fmt::float_to_str(m, prec);
+            var[mut] cur_exp: int = exp;
+            if (.len(ms) >= 2 and std::strn::byte_at(ms, 0) == 49 and std::strn::byte_at(ms, 1) == 48) {
+                cur_exp = cur_exp + 1;
+                ms = "1";
+            } else if (std::strn::find(ms, ".") >= 0) {
+                var[mut] end_i: int = .len(ms);
+                while (end_i > 0 and std::strn::byte_at(ms, end_i - 1) == 48) { end_i = end_i - 1; };
+                if (end_i > 0 and std::strn::byte_at(ms, end_i - 1) == 46) { end_i = end_i - 1; };
+                ms = std::strn::sub(ms, 0, end_i);
+            };
+            var cand: str = sign + ms + "e" + std::fmt::int_to_str(cur_exp);
+            best = cand;
+            var pf: flt = .parse_flt(cand, value::canonical_nan());
+            if (.flt_bits(pf) == target_bits) { return cand; };
+            prec = prec + 1;
+        };
+        return best;
+    };
+
+    var[mut] fprec: int = 0;
+    if (exp < 0) { fprec = 0 - exp; };
+    var[mut] best_f: str = "";
+    while (fprec <= 20) {
+        var[mut] fs: str = std::fmt::float_to_str(af, fprec);
+        if (std::strn::find(fs, ".") >= 0) {
+            var[mut] end_i: int = .len(fs);
+            while (end_i > 0 and std::strn::byte_at(fs, end_i - 1) == 48) { end_i = end_i - 1; };
+            if (end_i > 0 and std::strn::byte_at(fs, end_i - 1) == 46) { end_i = end_i - 1; };
+            fs = std::strn::sub(fs, 0, end_i);
+        };
+        if (std::strn::find(fs, ".") < 0) { fs = fs + ".0"; };
+        var cand: str = sign + fs;
+        best_f = cand;
+        var pf: flt = .parse_flt(cand, value::canonical_nan());
+        if (.flt_bits(pf) == target_bits) { return cand; };
+        fprec = fprec + 1;
+    };
+    return best_f;
+};
+
+fun toml_is_bare_key(name: str): bol = {
+    var b: vec[u8] = .str_bytes(name);
+    var n: int = .len(b);
+    if (n == 0) { return false; };
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = value::u8_to_int(b[i]);
+        var ok: bol = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45;
+        if (not ok) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fun toml_encode_key(ds[bor]: DataStore, kid: int, path: str): str / DataErr = {
+    var k: int = ds.nodes[kid].kind;
+    var[mut] name: str = "";
+    if (k == DATA_STR) {
+        name = fmt_utf8_node(ds, kid, path, "TOML") || report;
+    } else if (k == DATA_INT) {
+        name = std::fmt::int_to_str(ds.nodes[kid].int_val);
+    } else {
+        report make_data_err(path, "TOML keys must be strings or integers, not " + data_kind_name(k));
+    };
+    if (toml_is_bare_key(name)) { return name; };
+    return fmt_quote_str(name);
+};
+
+fun toml_is_table_array(ds[bor]: DataStore, nid: int): bol = {
+    if (ds.nodes[nid].kind != DATA_LIST) { return false; };
+    var n: int = .len(ds.nodes[nid].items);
+    if (n == 0) { return false; };
+    var[mut] i: int = 0;
+    while (i < n) {
+        var cid: int = ds.nodes[nid].items[i];
+        if (ds.nodes[cid].kind != DATA_MAP) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fun toml_is_section(ds[bor]: DataStore, nid: int): bol = {
+    if (ds.nodes[nid].kind == DATA_MAP) { return true; };
+    return toml_is_table_array(ds, nid);
+};
+
+pro toml_write_header(out[mut, bor]: vec[u8], header[bor]: vec[str], is_arr: bol): int = {
+    if (.len(out) > 0) { value::bytes_push_str(out, "\n"); };
+    if (is_arr) { value::bytes_push_str(out, "[["); } else { value::bytes_push_str(out, "["); };
+    var n: int = .len(header);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (i > 0) { value::bytes_push_str(out, "."); };
+        value::bytes_push_str(out, header[i]);
+        i = i + 1;
+    };
+    if (is_arr) { value::bytes_push_str(out, "]]\n"); } else { value::bytes_push_str(out, "]\n"); };
+    return 0;
+};
+
+pro toml_write_inline(ds[bor]: DataStore, nid: int, out[mut, bor]: vec[u8], path: str): int / DataErr = {
+    var k: int = ds.nodes[nid].kind;
+    if (k == DATA_NIL) {
+        report make_data_err(path, "TOML cannot represent nil");
+    };
+    if (k == DATA_BOOL) {
+        if (ds.nodes[nid].bol_val) { value::bytes_push_str(out, "true"); } else { value::bytes_push_str(out, "false"); };
+        return 0;
+    };
+    if (k == DATA_INT) {
+        value::bytes_push_str(out, std::fmt::int_to_str(ds.nodes[nid].int_val));
+        return 0;
+    };
+    if (k == DATA_FLOAT) {
+        var f: flt = ds.nodes[nid].flt_val;
+        if (.is_nan(f)) { value::bytes_push_str(out, "nan"); return 0; };
+        if (.is_inf(f)) {
+            if (f > 0.0) { value::bytes_push_str(out, "inf"); } else { value::bytes_push_str(out, "-inf"); };
+            return 0;
+        };
+        value::bytes_push_str(out, fmt_float_text(f));
+        return 0;
+    };
+    if (k == DATA_STR) {
+        var s: str = fmt_utf8_node(ds, nid, path, "TOML") || report;
+        value::bytes_push_str(out, fmt_quote_str(s));
+        return 0;
+    };
+    if (k == DATA_LIST) {
+        value::bytes_push_str(out, "[");
+        var n: int = .len(ds.nodes[nid].items);
+        var[mut] i: int = 0;
+        while (i < n) {
+            if (i > 0) { value::bytes_push_str(out, ", "); };
+            var sub_path: str = path + "[" + std::fmt::int_to_str(i + 1) + "]";
+            var item_id: int = ds.nodes[nid].items[i];
+            var _ok: int = toml_write_inline(ds, item_id, out, sub_path) || report;
+            i = i + 1;
+        };
+        value::bytes_push_str(out, "]");
+        return 0;
+    };
+    if (k == DATA_MAP) {
+        value::bytes_push_str(out, "{");
+        var n: int = .len(ds.nodes[nid].pairs);
+        var[mut] i: int = 0;
+        while (i < n) {
+            var kid: int = ds.nodes[nid].pairs[i].key;
+            var vid: int = ds.nodes[nid].pairs[i].val;
+            var sub_path: str = path + describe_data_key(ds, kid);
+            if (i > 0) { value::bytes_push_str(out, ", "); } else { value::bytes_push_str(out, " "); };
+            var kt: str = toml_encode_key(ds, kid, sub_path) || report;
+            value::bytes_push_str(out, kt + " = ");
+            var _ok: int = toml_write_inline(ds, vid, out, sub_path) || report;
+            i = i + 1;
+        };
+        if (n == 0) { value::bytes_push_str(out, "}"); } else { value::bytes_push_str(out, " }"); };
+        return 0;
+    };
+    return 0;
+};
+
+pro toml_write_table(
+    ds[bor]: DataStore,
+    map_nid: int,
+    header[mut, bor]: vec[str],
+    out[mut, bor]: vec[u8],
+    path: str,
+): int / DataErr = {
+    var n: int = .len(ds.nodes[map_nid].pairs);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var kid: int = ds.nodes[map_nid].pairs[i].key;
+        var vid: int = ds.nodes[map_nid].pairs[i].val;
+        if (not toml_is_section(ds, vid)) {
+            var sub_path: str = path + describe_data_key(ds, kid);
+            var kt: str = toml_encode_key(ds, kid, sub_path) || report;
+            value::bytes_push_str(out, kt + " = ");
+            var _ok: int = toml_write_inline(ds, vid, out, sub_path) || report;
+            value::bytes_push_str(out, "\n");
+        };
+        i = i + 1;
+    };
+    i = 0;
+    while (i < n) {
+        var kid: int = ds.nodes[map_nid].pairs[i].key;
+        var vid: int = ds.nodes[map_nid].pairs[i].val;
+        if (toml_is_section(ds, vid)) {
+            var sub_path: str = path + describe_data_key(ds, kid);
+            var kt: str = toml_encode_key(ds, kid, sub_path) || report;
+            header.push(kt);
+            if (ds.nodes[vid].kind == DATA_MAP) {
+                var cn: int = .len(ds.nodes[vid].pairs);
+                var[mut] has_inline: bol = (cn == 0);
+                var[mut] ci: int = 0;
+                while (ci < cn and not has_inline) {
+                    if (not toml_is_section(ds, ds.nodes[vid].pairs[ci].val)) { has_inline = true; };
+                    ci = ci + 1;
+                };
+                if (has_inline) {
+                    var _h: int = toml_write_header(out, [bor]header, false);
+                };
+                var _ok: int = toml_write_table(ds, vid, header, out, sub_path) || report;
+            } else if (ds.nodes[vid].kind == DATA_LIST) {
+                var ln: int = .len(ds.nodes[vid].items);
+                var[mut] li: int = 0;
+                while (li < ln) {
+                    var elem_id: int = ds.nodes[vid].items[li];
+                    if (ds.nodes[elem_id].kind == DATA_MAP) {
+                        var _h: int = toml_write_header(out, [bor]header, true);
+                        var ep: str = sub_path + "[" + std::fmt::int_to_str(li + 1) + "]";
+                        var _ok: int = toml_write_table(ds, elem_id, header, out, ep) || report;
+                    };
+                    li = li + 1;
+                };
+            };
+            header.pop();
+        };
+        i = i + 1;
+    };
+    return 0;
+};
+
+pro[exp] data_to_toml(ds[bor]: DataStore, root_nid: int): str / DataErr = {
+    if (root_nid < 0 or ds.nodes[root_nid].kind != DATA_MAP) {
+        var kn: str = "nil";
+        if (root_nid >= 0) { kn = data_kind_name(ds.nodes[root_nid].kind); };
+        report make_data_err("", "TOML needs a map at the top, not " + kn);
+    };
+    var[mut] out: vec[u8] = {};
+    var[mut] header: vec[str] = {};
+    var _ok: int = toml_write_table(ds, root_nid, [mut, bor]header, [mut, bor]out, "") || report;
+    return .str_from_bytes(out);
+};
+
+// YAML block-style encoder.
+pro yaml_pad(out[mut, bor]: vec[u8], indent: int): int = {
+    var[mut] i: int = 0;
+    while (i < indent) { out.push(32); i = i + 1; };
+    return 0;
+};
+
+fun yaml_scalar(ds[bor]: DataStore, nid: int, path: str): str / DataErr = {
+    var k: int = ds.nodes[nid].kind;
+    if (k == DATA_NIL) { return "null"; };
+    if (k == DATA_BOOL) {
+        if (ds.nodes[nid].bol_val) { return "true"; };
+        return "false";
+    };
+    if (k == DATA_INT) { return std::fmt::int_to_str(ds.nodes[nid].int_val); };
+    if (k == DATA_FLOAT) {
+        var f: flt = ds.nodes[nid].flt_val;
+        if (.is_nan(f)) { return ".nan"; };
+        if (.is_inf(f)) {
+            if (f > 0.0) { return ".inf"; };
+            return "-.inf";
+        };
+        var text: str = fmt_float_text(f);
+        var epos: int = std::strn::find(text, "e");
+        if (epos >= 0) {
+            var mant: str = .str_sub(text, 0, epos);
+            var exp_s: str = .str_sub(text, epos + 1, .len(text) - epos - 1);
+            var dot: str = "";
+            if (std::strn::find(mant, ".") < 0) { dot = ".0"; };
+            var sign: str = "";
+            if (.len(exp_s) > 0 and not std::strn::starts_with(exp_s, "-") and not std::strn::starts_with(exp_s, "+")) {
+                sign = "+";
+            };
+            return mant + dot + "e" + sign + exp_s;
+        };
+        return text;
+    };
+    if (k == DATA_STR) {
+        var s: str = fmt_utf8_node(ds, nid, path, "YAML") || report;
+        return fmt_quote_str(s);
+    };
+    if (k == DATA_LIST) { return "[]"; };
+    if (k == DATA_MAP) { return "{}"; };
+    return "null";
+};
+
+fun yaml_is_reserved(text: str): bol = {
+    var lo: str = std::strn::to_lower(text);
+    if (lo == "y" or lo == "n" or lo == "yes" or lo == "no") { return true; };
+    if (lo == "on" or lo == "off" or lo == "true" or lo == "false" or lo == "null") { return true; };
+    return false;
+};
+
+fun yaml_key(ds[bor]: DataStore, kid: int, path: str): str / DataErr = {
+    if (ds.nodes[kid].kind != DATA_STR) {
+        var sc: str = yaml_scalar(ds, kid, path) || report;
+        return sc;
+    };
+    var text: str = fmt_utf8_node(ds, kid, path, "YAML") || report;
+    var b: vec[u8] = .str_bytes(text);
+    var n: int = .len(b);
+    if (n > 0) {
+        var c0: int = value::u8_to_int(b[0]);
+        var[mut] plain: bol = (c0 >= 65 and c0 <= 90) or (c0 >= 97 and c0 <= 122) or c0 == 95;
+        var[mut] i: int = 1;
+        while (i < n and plain) {
+            var c: int = value::u8_to_int(b[i]);
+            if (not ((c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45)) {
+                plain = false;
+            };
+            i = i + 1;
+        };
+        if (plain and not yaml_is_reserved(text)) { return text; };
+    };
+    return fmt_quote_str(text);
+};
+
+pro yaml_write_value(ds[bor]: DataStore, nid: int, out[mut, bor]: vec[u8], indent: int, path: str): int / DataErr = {
+    var k: int = ds.nodes[nid].kind;
+    if (k == DATA_MAP and .len(ds.nodes[nid].pairs) > 0) {
+        value::bytes_push_str(out, "\n");
+        var _m: int = yaml_write_entries(ds, nid, out, indent, path, false) || report;
+        return 0;
+    };
+    if (k == DATA_LIST and .len(ds.nodes[nid].items) > 0) {
+        value::bytes_push_str(out, "\n");
+        var _l: int = yaml_write_list(ds, nid, out, indent, path) || report;
+        return 0;
+    };
+    var sc: str = yaml_scalar(ds, nid, path) || report;
+    value::bytes_push_str(out, " " + sc + "\n");
+    return 0;
+};
+
+pro yaml_write_entries(
+    ds[bor]: DataStore,
+    map_nid: int,
+    out[mut, bor]: vec[u8],
+    indent: int,
+    path: str,
+    first_inline: bol,
+): int / DataErr = {
+    var n: int = .len(ds.nodes[map_nid].pairs);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var kid: int = ds.nodes[map_nid].pairs[i].key;
+        var vid: int = ds.nodes[map_nid].pairs[i].val;
+        var sub_path: str = path + describe_data_key(ds, kid);
+        if (i > 0 or not first_inline) {
+            var _p: int = yaml_pad(out, indent);
+        };
+        var kt: str = yaml_key(ds, kid, sub_path) || report;
+        value::bytes_push_str(out, kt + ":");
+        var _v: int = yaml_write_value(ds, vid, out, indent + 2, sub_path) || report;
+        i = i + 1;
+    };
+    return 0;
+};
+
+pro yaml_write_list(ds[bor]: DataStore, list_nid: int, out[mut, bor]: vec[u8], indent: int, path: str): int / DataErr = {
+    var n: int = .len(ds.nodes[list_nid].items);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var item_id: int = ds.nodes[list_nid].items[i];
+        var sub_path: str = path + "[" + std::fmt::int_to_str(i + 1) + "]";
+        var _p: int = yaml_pad(out, indent);
+        value::bytes_push_str(out, "-");
+        if (ds.nodes[item_id].kind == DATA_MAP and .len(ds.nodes[item_id].pairs) > 0) {
+            value::bytes_push_str(out, " ");
+            var _e: int = yaml_write_entries(ds, item_id, out, indent + 2, sub_path, true) || report;
+        } else {
+            var _v: int = yaml_write_value(ds, item_id, out, indent + 2, sub_path) || report;
+        };
+        i = i + 1;
+    };
+    return 0;
+};
+
+pro[exp] data_to_yaml(ds[bor]: DataStore, root_nid: int): str / DataErr = {
+    var[mut] out: vec[u8] = {};
+    if (root_nid < 0) { return "null\n"; };
+    var k: int = ds.nodes[root_nid].kind;
+    if (k == DATA_MAP and .len(ds.nodes[root_nid].pairs) > 0) {
+        var _m: int = yaml_write_entries(ds, root_nid, [mut, bor]out, 0, "", false) || report;
+        return .str_from_bytes(out);
+    };
+    if (k == DATA_LIST and .len(ds.nodes[root_nid].items) > 0) {
+        var _l: int = yaml_write_list(ds, root_nid, [mut, bor]out, 0, "") || report;
+        return .str_from_bytes(out);
+    };
+    var sc: str = yaml_scalar(ds, root_nid, "") || report;
+    return sc + "\n";
+};
+
+// INI encoder.
+fun ini_text(ds[bor]: DataStore, nid: int, path: str, forbid_eq: bol, forbid_lb: bol, forbid_rb: bol): str / DataErr = {
+    var k: int = ds.nodes[nid].kind;
+    var[mut] text: str = "";
+    if (k == DATA_STR) {
+        text = fmt_utf8_node(ds, nid, path, "INI") || report;
+    } else if (k == DATA_INT) {
+        text = std::fmt::int_to_str(ds.nodes[nid].int_val);
+    } else if (k == DATA_BOOL) {
+        if (ds.nodes[nid].bol_val) { text = "true"; } else { text = "false"; };
+    } else if (k == DATA_FLOAT) {
+        var f: flt = ds.nodes[nid].flt_val;
+        if (.is_nan(f) or .is_inf(f)) {
+            report make_data_err(path, "INI cannot represent a NaN or infinite number");
+        };
+        text = fmt_float_text(f);
+    } else {
+        report make_data_err(path, "INI cannot represent " + data_kind_name(k) + " here");
+    };
+    var bytes: vec[u8] = .str_bytes(text);
+    var n: int = .len(bytes);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var b: int = value::u8_to_int(bytes[i]);
+        if (b == 10) { report make_data_err(path, "INI text cannot contain '\\n'"); };
+        if (b == 13) { report make_data_err(path, "INI text cannot contain '\\r'"); };
+        if (forbid_eq and b == 61) { report make_data_err(path, "INI text cannot contain '='"); };
+        if (forbid_lb and b == 91) { report make_data_err(path, "INI text cannot contain '['"); };
+        if (forbid_rb and b == 93) { report make_data_err(path, "INI text cannot contain ']'"); };
+        i = i + 1;
+    };
+    return text;
+};
+
+pro ini_write_entry(ds[bor]: DataStore, kid: int, vid: int, out[mut, bor]: vec[u8], path: str): int / DataErr = {
+    var sub_path: str = path + describe_data_key(ds, kid);
+    var name: str = ini_text(ds, kid, sub_path, true, true, false) || report;
+    if (ds.nodes[vid].kind == DATA_LIST) {
+        var n: int = .len(ds.nodes[vid].items);
+        var[mut] i: int = 0;
+        while (i < n) {
+            var ep: str = sub_path + "[" + std::fmt::int_to_str(i + 1) + "]";
+            var val_s: str = ini_text(ds, ds.nodes[vid].items[i], ep, false, false, false) || report;
+            value::bytes_push_str(out, name + "=" + val_s + "\n");
+            i = i + 1;
+        };
+    } else {
+        var val_s: str = ini_text(ds, vid, sub_path, false, false, false) || report;
+        value::bytes_push_str(out, name + "=" + val_s + "\n");
+    };
+    return 0;
+};
+
+pro[exp] data_to_ini(ds[bor]: DataStore, root_nid: int): str / DataErr = {
+    if (root_nid < 0 or ds.nodes[root_nid].kind != DATA_MAP) {
+        var kn: str = "nil";
+        if (root_nid >= 0) { kn = data_kind_name(ds.nodes[root_nid].kind); };
+        report make_data_err("", "INI needs a map at the top, not " + kn);
+    };
+    var[mut] out: vec[u8] = {};
+    var n: int = .len(ds.nodes[root_nid].pairs);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var kid: int = ds.nodes[root_nid].pairs[i].key;
+        var vid: int = ds.nodes[root_nid].pairs[i].val;
+        if (ds.nodes[vid].kind != DATA_MAP) {
+            var _e: int = ini_write_entry(ds, kid, vid, [mut, bor]out, "") || report;
+        };
+        i = i + 1;
+    };
+    i = 0;
+    while (i < n) {
+        var kid: int = ds.nodes[root_nid].pairs[i].key;
+        var vid: int = ds.nodes[root_nid].pairs[i].val;
+        if (ds.nodes[vid].kind == DATA_MAP) {
+            var sp: str = describe_data_key(ds, kid);
+            if (.len(out) > 0) { value::bytes_push_str([mut, bor]out, "\n"); };
+            var sec_name: str = ini_text(ds, kid, sp, false, false, true) || report;
+            value::bytes_push_str([mut, bor]out, "[" + sec_name + "]\n");
+            var sn: int = .len(ds.nodes[vid].pairs);
+            var[mut] j: int = 0;
+            while (j < sn) {
+                var skid: int = ds.nodes[vid].pairs[j].key;
+                var svid: int = ds.nodes[vid].pairs[j].val;
+                if (ds.nodes[svid].kind == DATA_MAP) {
+                    report make_data_err(sp + describe_data_key(ds, skid), "INI sections cannot contain maps");
+                };
+                var _e: int = ini_write_entry(ds, skid, svid, [mut, bor]out, sp) || report;
+                j = j + 1;
+            };
+        };
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+// TOML 1.0 parser using an arena of TomlNode entries.
+con TNODE_VALUE: int = 0;
+con TNODE_TABLE: int = 1;
+con TNODE_TABLES: int = 2;
+
+typ TomlEntry: rec = {
+    key: str,
+    kind: int,
+    data_nid: int,
+    table_id: int,
+    table_ids: vec[int],
+};
+
+typ TomlTable: rec = {
+    entries: vec[TomlEntry],
+    defined: bol,
+    dotted: bol,
+};
+
+typ TomlArena: rec = {
+    tables: vec[TomlTable],
+};
+
+pro toml_new_table(ta[mut, bor]: TomlArena, defined: bol, dotted: bol): int = {
+    var id: int = .len(ta.tables);
+    var tbl: TomlTable = { entries = {}, defined = defined, dotted = dotted };
+    ta.tables.push([mov]tbl);
+    return id;
+};
+
+fun toml_table_pos(ta[bor]: TomlArena, tid: int, key: str): int = {
+    var n: int = .len(ta.tables[tid].entries);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (ta.tables[tid].entries[i].key == key) { return i; };
+        i = i + 1;
+    };
+    return -1;
+};
+
+pro toml_descend(ta[mut, bor]: TomlArena, tid: int, key: str, dotted: bol): int / str = {
+    var pos: int = toml_table_pos([bor]ta, tid, key);
+    if (pos < 0) {
+        var child: int = toml_new_table(ta, false, dotted);
+        var ent: TomlEntry = { key = key, kind = TNODE_TABLE, data_nid = -1, table_id = child, table_ids = {} };
+        ta.tables[tid].entries.push([mov]ent);
+        return child;
+    };
+    var ek: int = ta.tables[tid].entries[pos].kind;
+    if (ek == TNODE_TABLE) {
+        var child: int = ta.tables[tid].entries[pos].table_id;
+        if (dotted and ta.tables[child].defined) {
+            report "dotted keys cannot extend the table '" + key + "'";
+        };
+        return child;
+    };
+    if (ek == TNODE_TABLES and not dotted) {
+        var tn: int = .len(ta.tables[tid].entries[pos].table_ids);
+        return ta.tables[tid].entries[pos].table_ids[tn - 1];
+    };
+    report "'" + key + "' is not a table";
+};
+
+pro toml_apply_header(ta[mut, bor]: TomlArena, root_tid: int, keys[bor]: vec[str], is_arr: bol): int / str = {
+    var kn: int = .len(keys);
+    var[mut] cur: int = root_tid;
+    var[mut] i: int = 0;
+    while (i < kn - 1) {
+        cur = toml_descend(ta, cur, keys[i], false) || report;
+        i = i + 1;
+    };
+    var last: str = keys[kn - 1];
+    var fresh: int = toml_new_table(ta, true, false);
+    var pos: int = toml_table_pos([bor]ta, cur, last);
+    if (pos < 0) {
+        if (is_arr) {
+            var[mut] tids: vec[int] = {};
+            tids.push(fresh);
+            var ent: TomlEntry = { key = last, kind = TNODE_TABLES, data_nid = -1, table_id = -1, table_ids = [mov]tids };
+            ta.tables[cur].entries.push([mov]ent);
+        } else {
+            var ent: TomlEntry = { key = last, kind = TNODE_TABLE, data_nid = -1, table_id = fresh, table_ids = {} };
+            ta.tables[cur].entries.push([mov]ent);
+        };
+        return 0;
+    };
+    var ek: int = ta.tables[cur].entries[pos].kind;
+    if (ek == TNODE_TABLES and is_arr) {
+        ta.tables[cur].entries[pos].table_ids.push(fresh);
+        return 0;
+    };
+    if (ek == TNODE_TABLE and not is_arr) {
+        var cid: int = ta.tables[cur].entries[pos].table_id;
+        if (not ta.tables[cid].defined and not ta.tables[cid].dotted) {
+            ta.tables[cid].defined = true;
+            return 0;
+        };
+        report "the table '" + std::strn::join(keys, ".") + "' is defined twice";
+    };
+    report "'" + std::strn::join(keys, ".") + "' is already defined as another kind of value";
+};
+
+fun toml_at_path(ta[bor]: TomlArena, root_tid: int, path[bor]: vec[str]): int = {
+    var[mut] cur: int = root_tid;
+    var pn: int = .len(path);
+    var[mut] i: int = 0;
+    while (i < pn) {
+        var pos: int = toml_table_pos(ta, cur, path[i]);
+        if (pos < 0) { return cur; };
+        var ek: int = ta.tables[cur].entries[pos].kind;
+        if (ek == TNODE_TABLE) {
+            cur = ta.tables[cur].entries[pos].table_id;
+        } else if (ek == TNODE_TABLES) {
+            var tn: int = .len(ta.tables[cur].entries[pos].table_ids);
+            cur = ta.tables[cur].entries[pos].table_ids[tn - 1];
+        };
+        i = i + 1;
+    };
+    return cur;
+};
+
+pro toml_insert_val(ta[mut, bor]: TomlArena, start_tid: int, keys[bor]: vec[str], data_nid: int): int / str = {
+    var kn: int = .len(keys);
+    var[mut] cur: int = start_tid;
+    var[mut] i: int = 0;
+    while (i < kn - 1) {
+        cur = toml_descend(ta, cur, keys[i], true) || report;
+        i = i + 1;
+    };
+    var last: str = keys[kn - 1];
+    if (toml_table_pos([bor]ta, cur, last) >= 0) {
+        report "the key '" + std::strn::join(keys, ".") + "' is defined twice";
+    };
+    var ent: TomlEntry = { key = last, kind = TNODE_VALUE, data_nid = data_nid, table_id = -1, table_ids = {} };
+    ta.tables[cur].entries.push([mov]ent);
+    return 0;
+};
+
+pro toml_table_to_data(ta[bor]: TomlArena, tid: int, ds[mut, bor]: DataStore): int / DataErr = {
+    var[mut] pairs: vec[DataPair] = {};
+    var n: int = .len(ta.tables[tid].entries);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var ek: int = ta.tables[tid].entries[i].kind;
+        var kid: int = data_add_str(ds, ta.tables[tid].entries[i].key);
+        var[mut] vid: int = -1;
+        if (ek == TNODE_VALUE) {
+            vid = ta.tables[tid].entries[i].data_nid;
+        } else if (ek == TNODE_TABLE) {
+            vid = toml_table_to_data(ta, ta.tables[tid].entries[i].table_id, ds) || report;
+        } else {
+            var[mut] items: vec[int] = {};
+            var tn: int = .len(ta.tables[tid].entries[i].table_ids);
+            var[mut] j: int = 0;
+            while (j < tn) {
+                var elem_nid: int = toml_table_to_data(ta, ta.tables[tid].entries[i].table_ids[j], ds) || report;
+                items.push(elem_nid);
+                j = j + 1;
+            };
+            vid = data_add_list(ds, [mov]items);
+        };
+        var dp: DataPair = { key = kid, val = vid };
+        pairs.push([mov]dp);
+        i = i + 1;
+    };
+    var mid: int = data_add_map(ds, [mov]pairs, "") || report;
+    return mid;
+};
+
+typ TomlParser: rec = {
+    tpos: int,
+};
+
+fun toml_is_ctrl(b: int): bol = {
+    return (b < 32 and b != 9) or b == 127;
+};
+
+fun toml_fail(src[bor]: vec[u8], pos: int, msg: str): DataErr = {
+    var limit: int = .min(pos, .len(src));
+    var[mut] line: int = 1;
+    var[mut] i: int = 0;
+    while (i < limit) {
+        if (value::u8_to_int(src[i]) == 10) { line = line + 1; };
+        i = i + 1;
+    };
+    return make_data_err("", "line " + std::fmt::int_to_str(line) + ": " + msg);
+};
+
+fun toml_peek(src[bor]: vec[u8], pos: int): int = {
+    if (pos >= .len(src)) { return -1; };
+    return value::u8_to_int(src[pos]);
+};
+
+fun toml_starts2(src[bor]: vec[u8], pos: int, a: int, b: int): bol = {
+    return pos + 1 < .len(src) and value::u8_to_int(src[pos]) == a and value::u8_to_int(src[pos + 1]) == b;
+};
+
+fun toml_starts3(src[bor]: vec[u8], pos: int, a: int, b: int, c: int): bol = {
+    return pos + 2 < .len(src) and value::u8_to_int(src[pos]) == a and value::u8_to_int(src[pos + 1]) == b and value::u8_to_int(src[pos + 2]) == c;
+};
+
+pro toml_space(src[bor]: vec[u8], tp[mut, bor]: TomlParser): int = {
+    var n: int = .len(src);
+    while (tp.tpos < n) {
+        var b: int = value::u8_to_int(src[tp.tpos]);
+        if (b == 32 or b == 9) { tp.tpos = tp.tpos + 1; } else { break; };
+    };
+    return 0;
+};
+
+pro toml_newline(src[bor]: vec[u8], tp[mut, bor]: TomlParser): bol = {
+    if (toml_peek(src, tp.tpos) == 10) { tp.tpos = tp.tpos + 1; return true; };
+    if (toml_starts2(src, tp.tpos, 13, 10)) { tp.tpos = tp.tpos + 2; return true; };
+    return false;
+};
+
+pro toml_comment(src[bor]: vec[u8], tp[mut, bor]: TomlParser): int / DataErr = {
+    if (toml_peek(src, tp.tpos) != 35) { return 0; };
+    var n: int = .len(src);
+    while (tp.tpos < n) {
+        var b: int = value::u8_to_int(src[tp.tpos]);
+        if (b == 10 or toml_starts2(src, tp.tpos, 13, 10)) { break; };
+        if (toml_is_ctrl(b)) { report toml_fail(src, tp.tpos, "control character in a comment"); };
+        tp.tpos = tp.tpos + 1;
+    };
+    return 0;
+};
+
+pro toml_eol(src[bor]: vec[u8], tp[mut, bor]: TomlParser): int / DataErr = {
+    var _s: int = toml_space(src, tp);
+    var _c: int = toml_comment(src, tp) || report;
+    if (tp.tpos == .len(src) or toml_newline(src, tp)) { return 0; };
+    report toml_fail(src, tp.tpos, "expected the end of the line");
+};
+
+pro toml_blank(src[bor]: vec[u8], tp[mut, bor]: TomlParser): int / DataErr = {
+    while (true) {
+        var _s: int = toml_space(src, tp);
+        var _c: int = toml_comment(src, tp) || report;
+        if (not toml_newline(src, tp)) { return 0; };
+    };
+    return 0;
+};
+
+fun toml_hex_val(b: int): int = {
+    if (b >= 48 and b <= 57) { return b - 48; };
+    if (b >= 65 and b <= 70) { return b - 55; };
+    if (b >= 97 and b <= 102) { return b - 87; };
+    return -1;
+};
+
+pro toml_push_utf8(out[mut, bor]: vec[u8], cp: int): int = {
+    if (cp <= 127) {
+        out.push(value::to_u8(cp));
+    } else if (cp <= 2047) {
+        out.push(value::to_u8(192 + .shr(cp, 6)));
+        out.push(value::to_u8(128 + .bit_and(cp, 63)));
+    } else if (cp <= 65535) {
+        out.push(value::to_u8(224 + .shr(cp, 12)));
+        out.push(value::to_u8(128 + .bit_and(.shr(cp, 6), 63)));
+        out.push(value::to_u8(128 + .bit_and(cp, 63)));
+    } else {
+        out.push(value::to_u8(240 + .shr(cp, 18)));
+        out.push(value::to_u8(128 + .bit_and(.shr(cp, 12), 63)));
+        out.push(value::to_u8(128 + .bit_and(.shr(cp, 6), 63)));
+        out.push(value::to_u8(128 + .bit_and(cp, 63)));
+    };
+    return 0;
+};
+
+pro toml_escape(src[bor]: vec[u8], tp[mut, bor]: TomlParser, out[mut, bor]: vec[u8]): int / DataErr = {
+    tp.tpos = tp.tpos + 1;
+    var b: int = toml_peek(src, tp.tpos);
+    if (b == 98) { out.push(8); tp.tpos = tp.tpos + 1; return 0; };
+    if (b == 116) { out.push(9); tp.tpos = tp.tpos + 1; return 0; };
+    if (b == 110) { out.push(10); tp.tpos = tp.tpos + 1; return 0; };
+    if (b == 102) { out.push(12); tp.tpos = tp.tpos + 1; return 0; };
+    if (b == 114) { out.push(13); tp.tpos = tp.tpos + 1; return 0; };
+    if (b == 34) { out.push(34); tp.tpos = tp.tpos + 1; return 0; };
+    if (b == 92) { out.push(92); tp.tpos = tp.tpos + 1; return 0; };
+    if (b == 117 or b == 85) {
+        var digits: int = 4;
+        if (b == 85) { digits = 8; };
+        tp.tpos = tp.tpos + 1;
+        if (tp.tpos + digits > .len(src)) { report toml_fail(src, tp.tpos, "invalid Unicode escape"); };
+        var[mut] cp: int = 0;
+        var[mut] i: int = 0;
+        while (i < digits) {
+            var hv: int = toml_hex_val(value::u8_to_int(src[tp.tpos + i]));
+            if (hv < 0) { report toml_fail(src, tp.tpos, "invalid Unicode escape"); };
+            cp = cp * 16 + hv;
+            i = i + 1;
+        };
+        if (cp > 1114111 or (cp >= 55296 and cp <= 57343)) {
+            report toml_fail(src, tp.tpos, "invalid Unicode escape");
+        };
+        tp.tpos = tp.tpos + digits;
+        var _u: int = toml_push_utf8(out, cp);
+        return 0;
+    };
+    report toml_fail(src, tp.tpos, "invalid escape sequence");
+};
+
+pro toml_basic_string(src[bor]: vec[u8], tp[mut, bor]: TomlParser): str / DataErr = {
+    tp.tpos = tp.tpos + 1;
+    var[mut] out: vec[u8] = {};
+    while (true) {
+        var b: int = toml_peek(src, tp.tpos);
+        if (b < 0 or b == 10 or b == 13) { report toml_fail(src, tp.tpos, "unterminated string"); };
+        if (b == 34) { tp.tpos = tp.tpos + 1; return .str_from_bytes(out); };
+        if (b == 92) {
+            var _e: int = toml_escape(src, tp, [mut, bor]out) || report;
+        } else if (toml_is_ctrl(b)) {
+            report toml_fail(src, tp.tpos, "control character in a string");
+        } else {
+            out.push(src[tp.tpos]);
+            tp.tpos = tp.tpos + 1;
+        };
+    };
+    return "";
+};
+
+pro toml_literal_string(src[bor]: vec[u8], tp[mut, bor]: TomlParser): str / DataErr = {
+    tp.tpos = tp.tpos + 1;
+    var start: int = tp.tpos;
+    while (true) {
+        var b: int = toml_peek(src, tp.tpos);
+        if (b < 0 or b == 10 or b == 13) { report toml_fail(src, tp.tpos, "unterminated string"); };
+        if (b == 39) {
+            var s: str = .str_from_bytes(value::bytes_slice(src, start, tp.tpos));
+            tp.tpos = tp.tpos + 1;
+            return s;
+        };
+        if (toml_is_ctrl(b)) { report toml_fail(src, tp.tpos, "control character in a string"); };
+        tp.tpos = tp.tpos + 1;
+    };
+    return "";
+};
+
+pro toml_multiline_string(src[bor]: vec[u8], tp[mut, bor]: TomlParser, quote: int): str / DataErr = {
+    tp.tpos = tp.tpos + 3;
+    var _nl: bol = toml_newline(src, tp);
+    var[mut] out: vec[u8] = {};
+    while (true) {
+        var b: int = toml_peek(src, tp.tpos);
+        if (b < 0) { report toml_fail(src, tp.tpos, "unterminated multi-line string"); };
+        if (b == quote) {
+            var[mut] qcount: int = 0;
+            while (toml_peek(src, tp.tpos + qcount) == quote) { qcount = qcount + 1; };
+            if (qcount >= 3) {
+                if (qcount > 5) { report toml_fail(src, tp.tpos, "too many quotes at the end of a multi-line string"); };
+                var[mut] qi: int = 0;
+                while (qi < qcount - 3) { out.push(value::to_u8(quote)); qi = qi + 1; };
+                tp.tpos = tp.tpos + qcount;
+                return .str_from_bytes(out);
+            };
+        };
+        if (b == 92 and quote == 34) {
+            var save: int = tp.tpos;
+            tp.tpos = tp.tpos + 1;
+            var _sp: int = toml_space(src, tp);
+            if (toml_newline(src, tp)) {
+                while (true) {
+                    var _sp2: int = toml_space(src, tp);
+                    if (not toml_newline(src, tp)) { break; };
+                };
+            } else {
+                tp.tpos = save;
+                var _e: int = toml_escape(src, tp, [mut, bor]out) || report;
+            };
+        } else if (b == 10) {
+            out.push(10);
+            tp.tpos = tp.tpos + 1;
+        } else if (b == 13 and toml_peek(src, tp.tpos + 1) == 10) {
+            out.push(10);
+            tp.tpos = tp.tpos + 2;
+        } else if (toml_is_ctrl(b)) {
+            report toml_fail(src, tp.tpos, "control character in a string");
+        } else {
+            out.push(src[tp.tpos]);
+            tp.tpos = tp.tpos + 1;
+        };
+    };
+    return "";
+};
+
+pro toml_simple_key(src[bor]: vec[u8], tp[mut, bor]: TomlParser): str / DataErr = {
+    var b: int = toml_peek(src, tp.tpos);
+    if (b == 34) {
+        if (toml_starts3(src, tp.tpos, 34, 34, 34)) { report toml_fail(src, tp.tpos, "a key cannot be a multi-line string"); };
+        var s: str = toml_basic_string(src, tp) || report;
+        return s;
+    };
+    if (b == 39) {
+        if (toml_starts3(src, tp.tpos, 39, 39, 39)) { report toml_fail(src, tp.tpos, "a key cannot be a multi-line string"); };
+        var s: str = toml_literal_string(src, tp) || report;
+        return s;
+    };
+    var start: int = tp.tpos;
+    while (tp.tpos < .len(src)) {
+        var c: int = value::u8_to_int(src[tp.tpos]);
+        var ok: bol = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45;
+        if (not ok) { break; };
+        tp.tpos = tp.tpos + 1;
+    };
+    if (start == tp.tpos) { report toml_fail(src, tp.tpos, "expected a key"); };
+    return .str_from_bytes(value::bytes_slice(src, start, tp.tpos));
+};
+
+pro toml_parse_key(src[bor]: vec[u8], tp[mut, bor]: TomlParser): vec[str] / DataErr = {
+    var first: str = toml_simple_key(src, tp) || report;
+    var[mut] keys: vec[str] = {};
+    keys.push(first);
+    while (true) {
+        var save: int = tp.tpos;
+        var _sp: int = toml_space(src, tp);
+        if (toml_peek(src, tp.tpos) != 46) {
+            tp.tpos = save;
+            return keys;
+        };
+        tp.tpos = tp.tpos + 1;
+        var _sp2: int = toml_space(src, tp);
+        var nxt: str = toml_simple_key(src, tp) || report;
+        keys.push(nxt);
+    };
+    return keys;
+};
+
+fun toml_digits_range(b[bor]: vec[u8], lo: int, hi: int): int = {
+    if (lo < 0 or hi > .len(b) or lo >= hi) { return -1; };
+    var[mut] val: int = 0;
+    var[mut] i: int = lo;
+    while (i < hi) {
+        var c: int = value::u8_to_int(b[i]);
+        if (c < 48 or c > 57) { return -1; };
+        val = val * 10 + (c - 48);
+        i = i + 1;
+    };
+    return val;
+};
+
+fun toml_is_date(b[bor]: vec[u8], off: int, length: int): bol = {
+    if (length != 10 or off + 10 > .len(b)) { return false; };
+    if (value::u8_to_int(b[off + 4]) != 45 or value::u8_to_int(b[off + 7]) != 45) { return false; };
+    var yr: int = toml_digits_range(b, off, off + 4);
+    var mo: int = toml_digits_range(b, off + 5, off + 7);
+    var dy: int = toml_digits_range(b, off + 8, off + 10);
+    return yr >= 0 and mo >= 1 and mo <= 12 and dy >= 1 and dy <= 31;
+};
+
+fun toml_is_time(b[bor]: vec[u8], off: int, end_pos: int, allow_offset: bol): bol = {
+    if (end_pos - off < 8) { return false; };
+    if (value::u8_to_int(b[off + 2]) != 58 or value::u8_to_int(b[off + 5]) != 58) { return false; };
+    var hr: int = toml_digits_range(b, off, off + 2);
+    var mn: int = toml_digits_range(b, off + 3, off + 5);
+    var sc: int = toml_digits_range(b, off + 6, off + 8);
+    if (hr < 0 or hr >= 24 or mn < 0 or mn >= 60 or sc < 0 or sc > 60) { return false; };
+    var[mut] p: int = off + 8;
+    if (p < end_pos and value::u8_to_int(b[p]) == 46) {
+        p = p + 1;
+        var fstart: int = p;
+        while (p < end_pos and value::u8_to_int(b[p]) >= 48 and value::u8_to_int(b[p]) <= 57) {
+            p = p + 1;
+        };
+        if (p == fstart) { return false; };
+    };
+    if (p == end_pos) { return true; };
+    if (not allow_offset) { return false; };
+    var rem: int = end_pos - p;
+    var zb: int = value::u8_to_int(b[p]);
+    if (rem == 1 and (zb == 90 or zb == 122)) { return true; };
+    if (rem == 6 and (zb == 43 or zb == 45) and value::u8_to_int(b[p + 3]) == 58) {
+        var zh: int = toml_digits_range(b, p + 1, p + 3);
+        var zm: int = toml_digits_range(b, p + 4, p + 6);
+        return zh >= 0 and zh < 24 and zm >= 0 and zm < 60;
+    };
+    return false;
+};
+
+fun toml_is_datetime(b[bor]: vec[u8]): bol = {
+    var n: int = .len(b);
+    if (n >= 10 and toml_is_date(b, 0, 10)) {
+        if (n == 10) { return true; };
+        var sep: int = value::u8_to_int(b[10]);
+        if (sep == 84 or sep == 116 or sep == 32) {
+            return toml_is_time(b, 11, n, true);
+        };
+        return false;
+    };
+    return toml_is_time(b, 0, n, false);
+};
+
+fun toml_clean_underscores(text: str, radix: int): opt[str] = {
+    var b: vec[u8] = .str_bytes(text);
+    var n: int = .len(b);
+    if (n == 0) { return nil; };
+    if (value::u8_to_int(b[0]) == 95 or value::u8_to_int(b[n - 1]) == 95) { return nil; };
+    var[mut] out: vec[u8] = {};
+    var[mut] prev_us: bol = false;
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = value::u8_to_int(b[i]);
+        if (c == 95) {
+            if (prev_us) { return nil; };
+            prev_us = true;
+        } else {
+            prev_us = false;
+            var d: int = toml_hex_val(c);
+            if (d < 0 or d >= radix) { return nil; };
+            out.push(b[i]);
+        };
+        i = i + 1;
+    };
+    return .str_from_bytes(out);
+};
+
+fun toml_parse_radix_int(digits: str, radix: int): opt[int] = {
+    var b: vec[u8] = .str_bytes(digits);
+    var n: int = .len(b);
+    if (n == 0) { return nil; };
+    var[mut] acc: int = 0;
+    var[mut] i: int = 0;
+    while (i < n) {
+        var d: int = toml_hex_val(value::u8_to_int(b[i]));
+        if (d < 0 or d >= radix) { return nil; };
+        if (acc > (value::INT_MAX - d) / radix) { return nil; };
+        acc = acc * radix + d;
+        i = i + 1;
+    };
+    return acc;
+};
+
+pro toml_parse_number(text: str, ds[mut, bor]: DataStore): int = {
+    var n: int = .len(text);
+    if (n == 0) { return -1; };
+    var b0: int = .str_byte(text, 0);
+    var[mut] neg: bol = false;
+    var[mut] has_sign: bol = false;
+    var[mut] body: str = text;
+    if (b0 == 43) { has_sign = true; body = .str_sub(text, 1, n - 1); }
+    else if (b0 == 45) { neg = true; has_sign = true; body = .str_sub(text, 1, n - 1); };
+    if (body == "inf") {
+        var infv: flt = 1.0 / 0.0;
+        if (neg) { infv = value::flt_neg(infv); };
+        return data_add_float(ds, infv);
+    };
+    if (body == "nan") {
+        return data_add_float(ds, 0.0 / 0.0);
+    };
+    if (std::strn::starts_with(body, "0x") or std::strn::starts_with(body, "0o") or std::strn::starts_with(body, "0b")) {
+        if (has_sign) { return -1; };
+        var[mut] radix: int = 16;
+        if (std::strn::starts_with(body, "0o")) { radix = 8; }
+        else if (std::strn::starts_with(body, "0b")) { radix = 2; };
+        var rest: str = .str_sub(body, 2, .len(body) - 2);
+        var clean: opt[str] = toml_clean_underscores(rest, radix);
+        when(clean) {
+            on(cs) {
+                var iv: opt[int] = toml_parse_radix_int(cs, radix);
+                when(iv) {
+                    on(num) { return data_add_int(ds, num); }
+                    * { return -1; }
+                };
+                return -1;
+            }
+            * { return -1; }
+        };
+        return -1;
+    };
+    var[mut] epos: int = std::strn::find(body, "e");
+    if (epos < 0) { epos = std::strn::find(body, "E"); };
+    var[mut] mant: str = body;
+    var[mut] exp_part: str = "";
+    var has_exp: bol = (epos >= 0);
+    if (has_exp) {
+        mant = .str_sub(body, 0, epos);
+        exp_part = .str_sub(body, epos + 1, .len(body) - epos - 1);
+    };
+    var dpos: int = std::strn::find(mant, ".");
+    var has_frac: bol = (dpos >= 0);
+    var[mut] whole_raw: str = mant;
+    var[mut] frac_raw: str = "";
+    if (has_frac) {
+        whole_raw = .str_sub(mant, 0, dpos);
+        frac_raw = .str_sub(mant, dpos + 1, .len(mant) - dpos - 1);
+    };
+    var whole_opt: opt[str] = toml_clean_underscores(whole_raw, 10);
+    var[mut] whole: str = "";
+    when(whole_opt) {
+        on(ws) { whole = ws; }
+        * { return -1; }
+    };
+    if (.len(whole) > 1 and .str_byte(whole, 0) == 48) { return -1; };
+    var sign: str = "";
+    if (neg) { sign = "-"; };
+    if (not has_frac and not has_exp) {
+        var full: vec[u8] = .str_bytes(sign + whole);
+        var parsed: opt[value::Value] = value::parse_lua_number([bor]full);
+        when(parsed) {
+            on(nv) {
+                when([bor]nv) {
+                    is(value::Value::Int(iv)) { return data_add_int(ds, iv); }
+                    * { return -1; }
+                };
+                return -1;
+            }
+            * { return -1; }
+        };
+        return -1;
+    };
+    var[mut] fstr: str = sign + whole;
+    if (has_frac) {
+        var frac_opt: opt[str] = toml_clean_underscores(frac_raw, 10);
+        when(frac_opt) {
+            on(fs) { fstr = fstr + "." + fs; }
+            * { return -1; }
+        };
+    };
+    if (has_exp) {
+        var[mut] esign: str = "";
+        var[mut] edig: str = exp_part;
+        if (.len(edig) > 0 and .str_byte(edig, 0) == 43) {
+            edig = .str_sub(edig, 1, .len(edig) - 1);
+        } else if (.len(edig) > 0 and .str_byte(edig, 0) == 45) {
+            esign = "-";
+            edig = .str_sub(edig, 1, .len(edig) - 1);
+        };
+        var eopt: opt[str] = toml_clean_underscores(edig, 10);
+        when(eopt) {
+            on(es) { fstr = fstr + "e" + esign + es; }
+            * { return -1; }
+        };
+    };
+    var fb: vec[u8] = .str_bytes(fstr);
+    var parsed_f: opt[value::Value] = value::parse_lua_number([bor]fb);
+    when(parsed_f) {
+        on(nv) {
+            when([bor]nv) {
+                is(value::Value::Float(fv)) { return data_add_float(ds, fv); }
+                is(value::Value::Int(iv)) { return data_add_float(ds, .int_to_flt(iv)); }
+                * { return -1; }
+            };
+            return -1;
+        }
+        * { return -1; }
+    };
+    return -1;
+};
+
+fun toml_is_token_byte(b: int): bol = {
+    if ((b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57)) { return true; };
+    return b == 95 or b == 43 or b == 45 or b == 46 or b == 58;
+};
+
+pro toml_parse_scalar(src[bor]: vec[u8], tp[mut, bor]: TomlParser, ds[mut, bor]: DataStore): int / DataErr = {
+    var start: int = tp.tpos;
+    while (tp.tpos < .len(src) and toml_is_token_byte(value::u8_to_int(src[tp.tpos]))) {
+        tp.tpos = tp.tpos + 1;
+    };
+    if (toml_is_date(src, start, tp.tpos - start)
+        and toml_peek(src, tp.tpos) == 32
+        and tp.tpos + 3 < .len(src)
+        and value::u8_to_int(src[tp.tpos + 1]) >= 48 and value::u8_to_int(src[tp.tpos + 1]) <= 57
+        and value::u8_to_int(src[tp.tpos + 2]) >= 48 and value::u8_to_int(src[tp.tpos + 2]) <= 57
+        and value::u8_to_int(src[tp.tpos + 3]) == 58) {
+        tp.tpos = tp.tpos + 1;
+        while (tp.tpos < .len(src) and toml_is_token_byte(value::u8_to_int(src[tp.tpos]))) {
+            tp.tpos = tp.tpos + 1;
+        };
+    };
+    if (tp.tpos == start) { report toml_fail(src, start, "expected a value"); };
+    var tok_bytes: vec[u8] = value::bytes_slice(src, start, tp.tpos);
+    var text: str = .str_from_bytes(tok_bytes);
+    if (text == "true") { return data_add_bool(ds, true); };
+    if (text == "false") { return data_add_bool(ds, false); };
+    if (toml_is_datetime([bor]tok_bytes)) { return data_add_str(ds, text); };
+    var num_nid: int = toml_parse_number(text, ds);
+    if (num_nid >= 0) { return num_nid; };
+    report toml_fail(src, start, "invalid value '" + text + "'");
+};
+
+pro toml_parse_value(
+    src[bor]: vec[u8],
+    tp[mut, bor]: TomlParser,
+    ds[mut, bor]: DataStore,
+    depth: int,
+): int / DataErr = {
+    if (depth > DATA_MAX_DEPTH) { report toml_fail(src, tp.tpos, "values are nested too deeply"); };
+    var b: int = toml_peek(src, tp.tpos);
+    if (b == 34) {
+        if (toml_starts3(src, tp.tpos, 34, 34, 34)) {
+            var s: str = toml_multiline_string(src, tp, 34) || report;
+            return data_add_str(ds, s);
+        };
+        var s: str = toml_basic_string(src, tp) || report;
+        return data_add_str(ds, s);
+    };
+    if (b == 39) {
+        if (toml_starts3(src, tp.tpos, 39, 39, 39)) {
+            var s: str = toml_multiline_string(src, tp, 39) || report;
+            return data_add_str(ds, s);
+        };
+        var s: str = toml_literal_string(src, tp) || report;
+        return data_add_str(ds, s);
+    };
+    if (b == 91) {
+        tp.tpos = tp.tpos + 1;
+        var[mut] items: vec[int] = {};
+        while (true) {
+            var _b1: int = toml_blank(src, tp) || report;
+            if (toml_peek(src, tp.tpos) == 93) {
+                tp.tpos = tp.tpos + 1;
+                return data_add_list(ds, [mov]items);
+            };
+            var elem: int = toml_parse_value(src, tp, ds, depth + 1) || report;
+            items.push(elem);
+            var _b2: int = toml_blank(src, tp) || report;
+            if (toml_peek(src, tp.tpos) == 93) {
+                tp.tpos = tp.tpos + 1;
+                return data_add_list(ds, [mov]items);
+            };
+            if (toml_peek(src, tp.tpos) != 44) {
+                report toml_fail(src, tp.tpos, "expected ',' or ']' in an array");
+            };
+            tp.tpos = tp.tpos + 1;
+        };
+    };
+    if (b == 123) {
+        tp.tpos = tp.tpos + 1;
+        var _sp: int = toml_space(src, tp);
+        var[mut] ta: TomlArena = { tables = {} };
+        var rtid: int = toml_new_table([mut, bor]ta, false, false);
+        if (toml_peek(src, tp.tpos) != 125) {
+            while (true) {
+                var _sp1: int = toml_space(src, tp);
+                var kstart: int = tp.tpos;
+                var keys: vec[str] = toml_parse_key(src, tp) || report;
+                var _sp2: int = toml_space(src, tp);
+                if (toml_peek(src, tp.tpos) != 61) {
+                    report toml_fail(src, tp.tpos, "expected '=' after a key");
+                };
+                tp.tpos = tp.tpos + 1;
+                var _sp3: int = toml_space(src, tp);
+                var val_nid: int = toml_parse_value(src, tp, ds, depth + 1) || report;
+                var _ins: int = toml_insert_val([mut, bor]ta, rtid, [bor]keys, val_nid) || on(emsg) {
+                    report toml_fail(src, kstart, emsg);
+                };
+                var _sp4: int = toml_space(src, tp);
+                if (toml_peek(src, tp.tpos) == 125) { tp.tpos = tp.tpos + 1; break; };
+                if (toml_peek(src, tp.tpos) != 44) {
+                    report toml_fail(src, tp.tpos, "expected ',' or '}' in an inline table");
+                };
+                tp.tpos = tp.tpos + 1;
+            };
+        } else {
+            tp.tpos = tp.tpos + 1;
+        };
+        var mid: int = toml_table_to_data([bor]ta, rtid, ds) || report;
+        return mid;
+    };
+    var sc: int = toml_parse_scalar(src, tp, ds) || report;
+    return sc;
+};
+
+pro[exp] data_from_toml(text: str): DataStore / DataErr = {
+    var src: vec[u8] = .str_bytes(text);
+    var[mut] start_at: int = 0;
+    if (toml_starts3([bor]src, 0, 239, 187, 191)) { start_at = 3; };
+    var[mut] tp: TomlParser = { tpos = start_at };
+    var[mut] ta: TomlArena = { tables = {} };
+    var root_tid: int = toml_new_table([mut, bor]ta, false, false);
+    var[mut] current: vec[str] = {};
+    var[mut] ds: DataStore = new_data_store();
+    while (true) {
+        var _bl: int = toml_blank([bor]src, [mut, bor]tp) || report;
+        var st: int = tp.tpos;
+        if (tp.tpos >= .len(src)) { break; };
+        if (toml_peek([bor]src, tp.tpos) == 91) {
+            var is_arr: bol = toml_starts2([bor]src, tp.tpos, 91, 91);
+            if (is_arr) { tp.tpos = tp.tpos + 2; } else { tp.tpos = tp.tpos + 1; };
+            var _sp1: int = toml_space([bor]src, [mut, bor]tp);
+            var keys: vec[str] = toml_parse_key([bor]src, [mut, bor]tp) || report;
+            var _sp2: int = toml_space([bor]src, [mut, bor]tp);
+            if (is_arr) {
+                if (not toml_starts2([bor]src, tp.tpos, 93, 93)) {
+                    report toml_fail([bor]src, tp.tpos, "expected the end of the table header");
+                };
+                tp.tpos = tp.tpos + 2;
+            } else {
+                if (toml_peek([bor]src, tp.tpos) != 93) {
+                    report toml_fail([bor]src, tp.tpos, "expected the end of the table header");
+                };
+                tp.tpos = tp.tpos + 1;
+            };
+            var _el: int = toml_eol([bor]src, [mut, bor]tp) || report;
+            var _hd: int = toml_apply_header([mut, bor]ta, root_tid, [bor]keys, is_arr) || on(emsg) {
+                report toml_fail([bor]src, st, emsg);
+            };
+            current = [mov]keys;
+        } else {
+            var keys: vec[str] = toml_parse_key([bor]src, [mut, bor]tp) || report;
+            var _sp1: int = toml_space([bor]src, [mut, bor]tp);
+            if (toml_peek([bor]src, tp.tpos) != 61) {
+                report toml_fail([bor]src, tp.tpos, "expected '=' after a key");
+            };
+            tp.tpos = tp.tpos + 1;
+            var _sp2: int = toml_space([bor]src, [mut, bor]tp);
+            var val_nid: int = toml_parse_value([bor]src, [mut, bor]tp, [mut, bor]ds, 0) || report;
+            var _el: int = toml_eol([bor]src, [mut, bor]tp) || report;
+            var target_tid: int = toml_at_path([bor]ta, root_tid, [bor]current);
+            var _ins: int = toml_insert_val([mut, bor]ta, target_tid, [bor]keys, val_nid) || on(emsg) {
+                report toml_fail([bor]src, st, emsg);
+            };
+        };
+    };
+    var root_nid: int = toml_table_to_data([bor]ta, root_tid, [mut, bor]ds) || report;
+    ds.root = root_nid;
+    return ds;
+};

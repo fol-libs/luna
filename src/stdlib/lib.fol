@@ -1,0 +1,241 @@
+// Standard library native ID registry, argument helpers, and dispatcher.
+
+use std: pkg = {"std"};
+
+// Native kind categories.
+con[exp] NK_BASE: int = 1;
+con[exp] NK_MATH: int = 2;
+con[exp] NK_TABLE: int = 3;
+con[exp] NK_STRING: int = 4;
+con[exp] NK_UTF8: int = 5;
+con[exp] NK_COROUTINE: int = 6;
+con[exp] NK_IO: int = 7;
+con[exp] NK_OS: int = 8;
+con[exp] NK_PACKAGE: int = 9;
+con[exp] NK_DEBUG: int = 10;
+con[exp] NK_FUNC: int = 11;
+
+typ Utf8Decode: rec = {
+    ok: bol,
+    cp: int,
+    next_pos: int,
+};
+
+// Argument reading helpers on thread stack.
+fun[exp] arg_at(v[bor]: heap::Vm, tid: int, base: int, argc: int, idx: int): value::Value = {
+    if (idx < 0 or idx >= argc) { return value::Value::Nil; };
+    return v.threads[tid].stack[base + idx];
+};
+
+fun[exp] arg_type_desc(v[bor]: heap::Vm, tid: int, base: int, argc: int, idx: int): str = {
+    if (idx < 0 or idx >= argc) { return "no value"; };
+    var av: value::Value = v.threads[tid].stack[base + idx];
+    return value::type_name([bor]av);
+};
+
+fun[exp] check_int_arg(v[bor]: heap::Vm, tid: int, base: int, argc: int, idx: int, fname: str): int / str = {
+    var av: value::Value = arg_at(v, tid, base, argc, idx);
+    var num_o: opt[value::Value] = vm::coerce_numeric(v, [bor]av);
+    when(num_o) {
+        on(nv) {
+            var io: opt[int] = vm::coerce_int_strict([bor]nv);
+            when(io) {
+                on(n) { return n; }
+                * {
+                    report "bad argument #" + std::fmt::int_to_str(idx + 1) + " to '" + fname + "' (number has no integer representation)";
+                }
+            };
+        }
+        * {
+            report "bad argument #" + std::fmt::int_to_str(idx + 1) + " to '" + fname + "' (number expected, got " + arg_type_desc(v, tid, base, argc, idx) + ")";
+        }
+    };
+};
+
+fun[exp] opt_int_arg(v[bor]: heap::Vm, tid: int, base: int, argc: int, idx: int, def_val: int, fname: str): int / str = {
+    var av: value::Value = arg_at(v, tid, base, argc, idx);
+    if (value::is_nil([bor]av)) { return def_val; };
+    var n: int = check_int_arg(v, tid, base, argc, idx, fname) || report;
+    return n;
+};
+
+fun[exp] check_flt_arg(v[bor]: heap::Vm, tid: int, base: int, argc: int, idx: int, fname: str): flt / str = {
+    var av: value::Value = arg_at(v, tid, base, argc, idx);
+    var fo: opt[flt] = vm::coerce_float(v, [bor]av);
+    when(fo) {
+        on(f) { return f; }
+        * {
+            report "bad argument #" + std::fmt::int_to_str(idx + 1) + " to '" + fname + "' (number expected, got " + arg_type_desc(v, tid, base, argc, idx) + ")";
+        }
+    };
+};
+
+pro[exp] check_str_bytes_arg(v[mut, bor]: heap::Vm, tid: int, base: int, argc: int, idx: int, fname: str): vec[u8] / str = {
+    var av: value::Value = arg_at([bor]v, tid, base, argc, idx);
+    when([bor]av) {
+        is(value::Value::Str(sid)) { return v.strings[sid].bytes; }
+        is(value::Value::Int(i)) { return .str_bytes(std::fmt::int_to_str(i)); }
+        is(value::Value::Float(f)) { return .str_bytes(value::format_lua_float(f, v.functional)); }
+        * {
+            report "bad argument #" + std::fmt::int_to_str(idx + 1) + " to '" + fname + "' (string expected, got " + arg_type_desc([bor]v, tid, base, argc, idx) + ")";
+        }
+    };
+};
+
+pro[exp] check_str_arg(v[mut, bor]: heap::Vm, tid: int, base: int, argc: int, idx: int, fname: str): str / str = {
+    var b: vec[u8] = check_str_bytes_arg(v, tid, base, argc, idx, fname) || report;
+    return value::bytes_to_str_lossy([bor]b);
+};
+
+fun[exp] check_table_arg(v[bor]: heap::Vm, tid: int, base: int, argc: int, idx: int, fname: str): int / str = {
+    var av: value::Value = arg_at(v, tid, base, argc, idx);
+    when([bor]av) {
+        is(value::Value::Table(tbl_id)) { return tbl_id; }
+        * {
+            report "bad argument #" + std::fmt::int_to_str(idx + 1) + " to '" + fname + "' (table expected, got " + arg_type_desc(v, tid, base, argc, idx) + ")";
+        }
+    };
+};
+
+// Write return values into ret_dest and yield NativeOutcome::Returned(n).
+pro[exp] ret_vals(v[mut, bor]: heap::Vm, tid: int, ret_dest: int, vals[bor]: vec[value::Value]): vm::NativeOutcome = {
+    var n: int = .len(vals);
+    heap::thread_ensure_stack(v, tid, ret_dest + n);
+    var[mut] i: int = 0;
+    while (i < n) {
+        v.threads[tid].stack[ret_dest + i] = vals[i];
+        i = i + 1;
+    };
+    return vm::NativeOutcome::Returned(n);
+};
+
+pro[exp] ret_one(v[mut, bor]: heap::Vm, tid: int, ret_dest: int, rv: value::Value): vm::NativeOutcome = {
+    heap::thread_ensure_stack(v, tid, ret_dest + 1);
+    v.threads[tid].stack[ret_dest] = rv;
+    return vm::NativeOutcome::Returned(1);
+};
+
+pro[exp] ret_two(v[mut, bor]: heap::Vm, tid: int, ret_dest: int, a: value::Value, b: value::Value): vm::NativeOutcome = {
+    heap::thread_ensure_stack(v, tid, ret_dest + 2);
+    v.threads[tid].stack[ret_dest] = a;
+    v.threads[tid].stack[ret_dest + 1] = b;
+    return vm::NativeOutcome::Returned(2);
+};
+
+fun[exp] ret_none(): vm::NativeOutcome = {
+    return vm::NativeOutcome::Returned(0);
+};
+
+fun[exp] ret_err(msg: str): vm::NativeOutcome = {
+    return vm::NativeOutcome::Raise(value::make_err_msg(msg));
+};
+
+// Install pure core libraries for functional mode (no coroutine).
+pro[exp] load_pure_core(v[mut, bor]: heap::Vm): non = {
+    load_base(v);
+    load_string(v);
+    load_table(v);
+    load_math(v);
+    load_utf8(v);
+    return;
+};
+
+// Install core libraries: base, string, table, math, coroutine, utf8.
+pro[exp] load_core(v[mut, bor]: heap::Vm): non = {
+    if (v.functional) { return; };
+    load_pure_core(v);
+    load_coroutine(v);
+    return;
+};
+
+pro[exp] try_load_core(v[mut, bor]: heap::Vm): int / str = {
+    if (v.functional) { report "the core library cannot be loaded into a functional state"; };
+    load_core(v);
+    return 0;
+};
+
+pro[exp] try_load_io(v[mut, bor]: heap::Vm): int / str = {
+    if (v.functional) { report "the io library cannot be loaded into a functional state"; };
+    load_io(v);
+    return 0;
+};
+
+pro[exp] try_load_os(v[mut, bor]: heap::Vm): int / str = {
+    if (v.functional) { report "the os library cannot be loaded into a functional state"; };
+    load_os(v);
+    return 0;
+};
+
+pro[exp] try_load_debug(v[mut, bor]: heap::Vm): int / str = {
+    if (v.functional) { report "the debug library cannot be loaded into a functional state"; };
+    load_debug(v);
+    return 0;
+};
+
+pro[exp] try_load_package(v[mut, bor]: heap::Vm): int / str = {
+    if (v.functional) { report "the package library cannot be loaded into a functional state"; };
+    load_package(v);
+    return 0;
+};
+
+// Install full libraries: core + io, os, package, debug.
+pro[exp] load_full(v[mut, bor]: heap::Vm): non = {
+    if (v.functional) { return; };
+    load_core(v);
+    load_io(v);
+    load_os(v);
+    load_package(v);
+    load_debug(v);
+    return;
+};
+
+// Central standard-library native callback dispatcher.
+pro[exp] dispatch_stdlib(
+    v[mut, bor]: heap::Vm,
+    tid: int,
+    native_id: int,
+    base: int,
+    argc: int,
+    ret_dest: int,
+    exp_ret: int,
+): vm::NativeOutcome = {
+    var nk: int = v.callbacks[native_id].kind;
+    var tag: int = v.callbacks[native_id].tag;
+    when(nk) {
+        case(NK_BASE) { return call_base(v, tid, native_id, tag, base, argc, ret_dest, exp_ret); }
+        case(NK_MATH) { return call_math(v, tid, tag, base, argc, ret_dest, exp_ret); }
+        case(NK_TABLE) { return call_table(v, tid, native_id, tag, base, argc, ret_dest, exp_ret); }
+        case(NK_STRING) { return call_string(v, tid, native_id, tag, base, argc, ret_dest, exp_ret); }
+        case(NK_UTF8) { return call_utf8(v, tid, native_id, tag, base, argc, ret_dest); }
+        case(NK_COROUTINE) { return call_coroutine(v, tid, native_id, tag, base, argc, ret_dest, exp_ret); }
+        case(NK_IO) { return call_io(v, tid, native_id, tag, base, argc, ret_dest, exp_ret); }
+        case(NK_OS) { return call_os(v, tid, tag, base, argc, ret_dest); }
+        case(NK_PACKAGE) { return call_package(v, tid, native_id, tag, base, argc, ret_dest, exp_ret); }
+        case(NK_DEBUG) { return call_debug(v, tid, tag, base, argc, ret_dest); }
+        * { return ret_err("unknown native callback kind"); }
+    };
+};
+
+// Create a VM with core libraries loaded.
+pro[exp] new_core_vm(): heap::Vm = {
+    var[mut] v: heap::Vm = heap::new_vm();
+    load_core([mut, bor]v);
+    return v;
+};
+
+// Create a VM with all standard libraries loaded.
+pro[exp] new_full_vm(): heap::Vm = {
+    var[mut] v: heap::Vm = heap::new_vm();
+    load_full([mut, bor]v);
+    return v;
+};
+
+// Compile and execute a Lua source string on `v` using standard-library dispatch.
+pro[exp] run_lua_source(v[mut, bor]: heap::Vm, source: str, chunk_name: str): vec[value::Value] / value::LuaErr = {
+    var src_bytes: vec[u8] = .str_bytes(source);
+    var g_id: int = v.globals_table;
+    var cid: int = compiler::load_chunk(v, [bor]src_bytes, chunk_name, "bt", value::Value::Table(g_id)) || report;
+    var empty_args: vec[value::Value] = {};
+    var out: vec[value::Value] = vm::run_closure(v, cid, [bor]empty_args, dispatch_stdlib) || report;
+    return out;
+};

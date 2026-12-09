@@ -1,0 +1,430 @@
+// Manifest-tracked file materialization (.luna-files.json) for `luna build`.
+
+con[exp] FILES_MANIFEST: str = ".luna-files.json";
+con FILES_FORMAT: str = "luna-files-1";
+
+typ[exp] Written: rec = {
+    written: vec[str],
+    unchanged: vec[str],
+    removed: vec[str],
+    kept: vec[str],
+};
+
+typ FileSpec: rec = {
+    name: str,
+    text: vec[u8],
+    executable: bol,
+};
+
+typ[exp] FileHashEntry: rec = {
+    name: str,
+    hash: str,
+};
+
+fun[exp] content_hash_bytes(bytes[bor]: vec[u8]): str = {
+    return std::hash::sha256_bytes_hex(bytes);
+};
+
+fun[exp] content_hash_str(text: str): str = {
+    return std::hash::sha256_hex(text);
+};
+
+fun is_safe_rel_path(name: str): bol = {
+    if (.len(name) == 0 or name == FILES_MANIFEST) { return false; };
+    var raw: vec[u8] = .str_bytes(name);
+    var rlen: int = .len(raw);
+    var[mut] bi: int = 0;
+    while (bi < rlen) {
+        if (value::u8_to_int(raw[bi]) == 0) { return false; };
+        bi = bi + 1;
+    };
+    if (std::path::is_absolute(name)) { return false; };
+    if (std::strn::ends_with(name, "/")) { return false; };
+    var parts: vec[str] = std::strn::split(name, "/");
+    var n: int = .len(parts);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var seg: str = parts[i];
+        if (.len(seg) == 0 or seg == "." or seg == "..") { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fun extract_file_specs(ds[bor]: DataStore, root_nid: int): vec[FileSpec] / str = {
+    if (root_nid < 0 or ds.nodes[root_nid].kind != DATA_MAP) {
+        report "files: expected a map from paths to file contents";
+    };
+    var[mut] out: vec[FileSpec] = {};
+    var n: int = .len(ds.nodes[root_nid].pairs);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var kid: int = ds.nodes[root_nid].pairs[i].key;
+        var vid: int = ds.nodes[root_nid].pairs[i].val;
+        var name_opt: opt[str] = data_as_utf8(ds, kid);
+        var[mut] name: str = "";
+        when(name_opt) {
+            on(s) { name = s; }
+            * { report "files: file paths must be UTF-8 strings"; }
+        };
+        if (not is_safe_rel_path(name)) {
+            report name + ": file paths are relative, without '.' or '..', and not the manifest";
+        };
+        var vk: int = ds.nodes[vid].kind;
+        if (vk == DATA_STR) {
+            var sp: FileSpec = { name = name, text = ds.nodes[vid].bytes, executable = false };
+            out.push([mov]sp);
+        } else if (vk == DATA_MAP) {
+            var[mut] has_text: bol = false;
+            var[mut] text_bytes: vec[u8] = {};
+            var[mut] is_exec: bol = false;
+            var fn_cnt: int = .len(ds.nodes[vid].pairs);
+            var[mut] j: int = 0;
+            while (j < fn_cnt) {
+                var fkid: int = ds.nodes[vid].pairs[j].key;
+                var fvid: int = ds.nodes[vid].pairs[j].val;
+                var fk_opt: opt[str] = data_as_utf8(ds, fkid);
+                var[mut] fkey: str = "";
+                when(fk_opt) {
+                    on(s) { fkey = s; }
+                    * { report name + ": a file is a string or { text = string, executable = boolean }"; }
+                };
+                if (fkey == "text" and ds.nodes[fvid].kind == DATA_STR) {
+                    has_text = true;
+                    text_bytes = ds.nodes[fvid].bytes;
+                } else if (fkey == "executable" and ds.nodes[fvid].kind == DATA_BOOL) {
+                    is_exec = ds.nodes[fvid].bol_val;
+                } else {
+                    report name + ": a file is a string or { text = string, executable = boolean }";
+                };
+                j = j + 1;
+            };
+            if (not has_text) {
+                report name + ": the file has no text";
+            };
+            var sp: FileSpec = { name = name, text = [mov]text_bytes, executable = is_exec };
+            out.push([mov]sp);
+        } else {
+            report name + ": a file is a string or { text = string, executable = boolean }";
+        };
+        i = i + 1;
+    };
+    return out;
+};
+
+pro read_manifest(out_dir: str): vec[FileHashEntry] / str = {
+    var mpath: str = std::path::join(out_dir, FILES_MANIFEST);
+    if (not .file_exists(mpath)) {
+        var empty: vec[FileHashEntry] = {};
+        return empty;
+    };
+    var raw: vec[u8] = .read_bytes(mpath);
+    if (std::os::failed()) {
+        if (std::os::not_found()) {
+            var empty: vec[FileHashEntry] = {};
+            return empty;
+        };
+        report mpath + ": " + std::os::error();
+    };
+    var n: int = .len(raw);
+    if (n > 0 and .utf8_prefix_len(raw) != n) {
+        report mpath + ": the manifest is not readable; remove it to start over";
+    };
+    var text: str = .str_from_bytes(raw);
+    var[mut] jfail: bol = false;
+    var empty_ds: DataStore = new_data_store();
+    var ds: DataStore = data_from_json(text) || on(_e) {
+        jfail = true;
+        empty_ds
+    };
+    if (jfail) {
+        report mpath + ": the manifest is not readable; remove it to start over";
+    };
+    var ds_root: int = ds.root;
+    var fmt_nid: int = data_get_field([bor]ds, ds_root, "format");
+    var fmt_opt: opt[str] = data_as_utf8([bor]ds, fmt_nid);
+    var[mut] fmt_ok: bol = false;
+    when(fmt_opt) {
+        on(s) { fmt_ok = (s == FILES_FORMAT); }
+        * { fmt_ok = false; }
+    };
+    if (not fmt_ok) {
+        report mpath + ": the manifest is not readable; remove it to start over";
+    };
+    var files_nid: int = data_get_field([bor]ds, ds_root, "files");
+    if (files_nid < 0 or ds.nodes[files_nid].kind != DATA_MAP) {
+        report mpath + ": the manifest is not readable; remove it to start over";
+    };
+    var[mut] out: vec[FileHashEntry] = {};
+    var cnt: int = .len(ds.nodes[files_nid].pairs);
+    var[mut] i: int = 0;
+    while (i < cnt) {
+        var kid: int = ds.nodes[files_nid].pairs[i].key;
+        var vid: int = ds.nodes[files_nid].pairs[i].val;
+        var kn: opt[str] = data_as_utf8([bor]ds, kid);
+        var vh: opt[str] = data_as_utf8([bor]ds, vid);
+        var[mut] ks: str = "";
+        var[mut] hs: str = "";
+        when(kn) {
+            on(s) { ks = s; }
+            * { report mpath + ": the manifest is not readable; remove it to start over"; }
+        };
+        when(vh) {
+            on(s) { hs = s; }
+            * { report mpath + ": the manifest is not readable; remove it to start over"; }
+        };
+        if (not is_safe_rel_path(ks)) {
+            report mpath + ": the manifest contains an invalid file path; remove it to start over";
+        };
+        var me: FileHashEntry = { name = ks, hash = hs };
+        out.push([mov]me);
+        i = i + 1;
+    };
+    return out;
+};
+
+fun manifest_lookup(entries[bor]: vec[FileHashEntry], name: str): opt[str] = {
+    var n: int = .len(entries);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (entries[i].name == name) { return entries[i].hash; };
+        i = i + 1;
+    };
+    return nil;
+};
+
+fun specs_contains(specs[bor]: vec[FileSpec], name: str): bol = {
+    var n: int = .len(specs);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (specs[i].name == name) { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+// Returns nil if missing, "" if directory, or SHA-256 hex of file bytes.
+pro current_file_hash(fpath: str): opt[str] / str = {
+    var st: vec[int] = std::fs::lstat(fpath);
+    if (.len(st) < 13) {
+        if (std::os::not_found()) { return nil; };
+        report fpath + ": " + std::os::error();
+    };
+    if (std::fs::is_dir_mode(st[2])) { return ""; };
+    var raw: vec[u8] = .read_bytes(fpath);
+    if (std::os::failed()) {
+        report fpath + ": " + std::os::error();
+    };
+    return content_hash_bytes([bor]raw);
+};
+
+pro file_is_executable(fpath: str): bol = {
+    var perm: int = .permissions(fpath);
+    if (perm < 0) { return false; };
+    return .bit_and(perm, 73) != 0;
+};
+
+pro write_file_atomic(fpath: str, bytes[bor]: vec[u8], executable: bol): int / str = {
+    var pdir: str = std::path::parent(fpath);
+    if (.len(pdir) > 0) {
+        if (.make_dir(pdir) != 0) {
+            report pdir + ": " + std::os::error();
+        };
+    };
+    var dir_for_tmp: str = pdir;
+    var tmp: str = .temp_file_in(dir_for_tmp, ".luna-tmp-");
+    if (.len(tmp) == 0) {
+        report fpath + ": " + std::os::error();
+    };
+    if (.write_bytes(tmp, bytes) != 0) {
+        var _rm: int = .remove_file(tmp);
+        report fpath + ": " + std::os::error();
+    };
+    var mode: int = 420;
+    if (executable) { mode = 493; };
+    if (.set_permissions(tmp, mode) != 0) {
+        var _rm: int = .remove_file(tmp);
+        report fpath + ": " + std::os::error();
+    };
+    if (.rename_file(tmp, fpath) != 0) {
+        var _rm: int = .remove_file(tmp);
+        report fpath + ": " + std::os::error();
+    };
+    return 0;
+};
+
+pro remove_and_prune(out_dir: str, fpath: str): int / str = {
+    if (.remove_file(fpath) != 0) {
+        report fpath + ": " + std::os::error();
+    };
+    var[mut] parent: str = std::path::parent(fpath);
+    while (.len(parent) > 0 and parent != out_dir) {
+        var entries: vec[str] = .dir_entries(parent);
+        if (.len(entries) > 0) { break; };
+        if (.remove_dir_all(parent) != 0) { break; };
+        parent = std::path::parent(parent);
+    };
+    return 0;
+};
+
+pro[exp] write_files(ds[bor]: DataStore, root_nid: int, out_dir: str, force: bol): Written / str = {
+    var specs: vec[FileSpec] = extract_file_specs(ds, root_nid) || report;
+    if (.make_dir(out_dir) != 0) {
+        report out_dir + ": " + std::os::error();
+    };
+    var[mut] canon_out: str = std::fs::resolve(out_dir);
+    if (.len(canon_out) == 0) { canon_out = out_dir; };
+    var[mut] out_prefix: str = canon_out + "/";
+    if (std::strn::ends_with(canon_out, "/")) { out_prefix = canon_out; };
+    var previous: vec[FileHashEntry] = read_manifest(out_dir) || report;
+
+    var[mut] conflicts: vec[str] = {};
+    var[mut] up_to_date_flags: vec[bol] = {};
+    var[mut] wanted_hashes: vec[str] = {};
+    var n: int = .len(specs);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var name: str = specs[i].name;
+        var pparts: vec[str] = std::strn::split(name, "/");
+        var pn: int = .len(pparts);
+        var[mut] pcur: str = out_dir;
+        var[mut] pi: int = 0;
+        while (pi < pn - 1) {
+            pcur = std::path::join(pcur, pparts[pi]);
+            var pres: str = std::fs::resolve(pcur);
+            if (.len(pres) > 0 and pres != canon_out and not std::strn::starts_with(pres, out_prefix)) {
+                report name + ": resolves outside the output directory";
+            };
+            pi = pi + 1;
+        };
+        var fpath: str = std::path::join(out_dir, name);
+        var wanted: str = content_hash_bytes([bor]specs[i].text);
+        wanted_hashes.push(wanted);
+        var cur_opt: opt[str] = current_file_hash(fpath) || report;
+        var prev_opt: opt[str] = manifest_lookup([bor]previous, name);
+
+        var[mut] is_dir: bol = false;
+        var[mut] has_cur: bol = false;
+        var[mut] cur_h: str = "";
+        when(cur_opt) {
+            on(s) {
+                has_cur = true;
+                cur_h = s;
+                if (.len(s) == 0) { is_dir = true; };
+            }
+            * { has_cur = false; }
+        };
+        var[mut] has_prev: bol = false;
+        var[mut] prev_h: str = "";
+        when(prev_opt) {
+            on(s) { has_prev = true; prev_h = s; }
+            * { has_prev = false; }
+        };
+
+        var up_to_date: bol = has_cur and cur_h == wanted and file_is_executable(fpath) == specs[i].executable;
+        var ours: bol = (not has_cur) or (has_prev and cur_h == prev_h);
+        if (is_dir) {
+            conflicts.push(name + " (a directory)");
+        } else if (not up_to_date and not ours and not force) {
+            if (has_prev) {
+                conflicts.push(name + " (changed since luna wrote it)");
+            } else {
+                conflicts.push(name + " (not written by luna)");
+            };
+        };
+        up_to_date_flags.push(up_to_date);
+        i = i + 1;
+    };
+
+    if (.len(conflicts) > 0) {
+        var[mut] msg: str = "refusing to replace files luna did not write:";
+        var cn: int = .len(conflicts);
+        var[mut] ci: int = 0;
+        while (ci < cn) {
+            msg = msg + "\n  " + conflicts[ci];
+            ci = ci + 1;
+        };
+        report msg;
+    };
+
+    var[mut] res: Written = { written = {}, unchanged = {}, removed = {}, kept = {} };
+    var[mut] mds: DataStore = new_data_store();
+    var[mut] fpairs: vec[DataPair] = {};
+    i = 0;
+    while (i < n) {
+        var name: str = specs[i].name;
+        var fpath: str = std::path::join(out_dir, name);
+        if (up_to_date_flags[i]) {
+            res.unchanged.push(name);
+        } else {
+            var is_ex: bol = specs[i].executable;
+            var _w: int = write_file_atomic(fpath, [bor]specs[i].text, is_ex) || report;
+            res.written.push(name);
+        };
+        var kid: int = data_add_str([mut, bor]mds, name);
+        var vid: int = data_add_str([mut, bor]mds, wanted_hashes[i]);
+        var dp: DataPair = { key = kid, val = vid };
+        fpairs.push([mov]dp);
+        i = i + 1;
+    };
+
+    var pn: int = .len(previous);
+    var[mut] pi: int = 0;
+    while (pi < pn) {
+        var pname: str = previous[pi].name;
+        var phash: str = previous[pi].hash;
+        if (not specs_contains([bor]specs, pname)) {
+            var sparts: vec[str] = std::strn::split(pname, "/");
+            var sn: int = .len(sparts);
+            var[mut] scur: str = out_dir;
+            var[mut] si: int = 0;
+            var[mut] safe_stale: bol = is_safe_rel_path(pname);
+            while (safe_stale and si < sn - 1) {
+                scur = std::path::join(scur, sparts[si]);
+                var sres: str = std::fs::resolve(scur);
+                if (.len(sres) > 0 and sres != canon_out and not std::strn::starts_with(sres, out_prefix)) {
+                    safe_stale = false;
+                };
+                si = si + 1;
+            };
+            if (not safe_stale) {
+                report pname + ": resolves outside the output directory";
+            };
+            var fpath: str = std::path::join(out_dir, pname);
+            var cur_opt: opt[str] = current_file_hash(fpath) || report;
+            when(cur_opt) {
+                on(cur_h) {
+                    if (cur_h == phash) {
+                        var _rm: int = remove_and_prune(out_dir, fpath) || report;
+                        res.removed.push(pname);
+                    } else {
+                        res.kept.push(pname);
+                    };
+                }
+                * { }
+            };
+        };
+        pi = pi + 1;
+    };
+
+    var fmap_nid: int = data_add_map([mut, bor]mds, [mov]fpairs, "") || on(e) {
+        report format_data_err([bor]e);
+    };
+    var[mut] mpairs: vec[DataPair] = {};
+    var k_files: int = data_add_str([mut, bor]mds, "files");
+    var k_fmt: int = data_add_str([mut, bor]mds, "format");
+    var v_fmt: int = data_add_str([mut, bor]mds, FILES_FORMAT);
+    var p1: DataPair = { key = k_files, val = fmap_nid };
+    var p2: DataPair = { key = k_fmt, val = v_fmt };
+    mpairs.push([mov]p1);
+    mpairs.push([mov]p2);
+    var mroot: int = data_add_map([mut, bor]mds, [mov]mpairs, "") || on(e) {
+        report format_data_err([bor]e);
+    };
+    var mjson: str = data_to_json([bor]mds, mroot, true) || on(e) {
+        report format_data_err([bor]e);
+    };
+    var mbytes: vec[u8] = .str_bytes(mjson + "\n");
+    var _wm: int = write_file_atomic(std::path::join(out_dir, FILES_MANIFEST), [bor]mbytes, false) || report;
+    return res;
+};
